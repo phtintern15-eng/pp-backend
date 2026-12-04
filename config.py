@@ -17,11 +17,12 @@ IMAGES_DIR = os.path.join(FRONTEND_DIR, "images")
 UPLOADS_DIR = os.path.join(FRONTEND_DIR, "uploads")
 SQLITE_PATH = os.path.join(BACKEND_DIR, "primeproperty.db")
 
-# Ensure required directories exist
-os.makedirs(UPLOADS_DIR, exist_ok=True)
-os.makedirs(CSS_DIR, exist_ok=True)
-os.makedirs(JS_DIR, exist_ok=True)
-os.makedirs(IMAGES_DIR, exist_ok=True)
+# Ensure required directories exist (non-fatal on restricted cPanel paths)
+for _dir in (UPLOADS_DIR, CSS_DIR, JS_DIR, IMAGES_DIR):
+    try:
+        os.makedirs(_dir, exist_ok=True)
+    except OSError:
+        pass
 
 # Load .env with encoding fallback (UTF-8 then latin-1 per cPanel spec)
 env_path = os.path.join(BACKEND_DIR, ".env")
@@ -67,8 +68,8 @@ class Config:
     DB_TYPE = os.getenv("DB_TYPE", "auto").lower()
 
     # Shared Host Connection Pooling (Safe for cPanel max_user_connections limits)
-    DB_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "10"))
-    DB_MAX_OVERFLOW = int(os.getenv("DB_MAX_OVERFLOW", "20"))
+    DB_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "2" if ENV == "production" else "10"))
+    DB_MAX_OVERFLOW = int(os.getenv("DB_MAX_OVERFLOW", "2" if ENV == "production" else "20"))
     DB_POOL_RECYCLE = int(os.getenv("DB_POOL_RECYCLE", "280"))
     DB_POOL_PRE_PING = True
 

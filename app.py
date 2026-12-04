@@ -19,7 +19,8 @@ from schemas import (BaseModel, ClientCreate, ClientUpdate, ConsultantProfileUpd
 active_sessions: Dict[int, datetime] = {}
 SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_MINUTES = config.SECRET_KEY, config.ALGORITHM, config.ACCESS_TOKEN_EXPIRE_MINUTES
 FRONTEND_DIR, CSS_DIR, JS_DIR, IMAGES_DIR, UPLOADS_DIR = map(os.path.abspath, (config.FRONTEND_DIR, config.CSS_DIR, config.JS_DIR, config.IMAGES_DIR, config.UPLOADS_DIR))
-os.makedirs(UPLOADS_DIR, exist_ok=True)
+try: os.makedirs(UPLOADS_DIR, exist_ok=True)
+except OSError: pass
 app = Flask(__name__, template_folder=FRONTEND_DIR, static_folder=None); application = app
 if config.BEHIND_PROXY:
     try: from werkzeug.middleware.proxy_fix import ProxyFix; app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1, x_prefix=1)
@@ -27,7 +28,8 @@ if config.BEHIND_PROXY:
 CORS(app, supports_credentials=True)
 app.config.update(SECRET_KEY=config.SECRET_KEY, DEBUG=config.DEBUG, SESSION_COOKIE_NAME=config.SESSION_COOKIE_NAME, SESSION_COOKIE_SECURE=config.SESSION_COOKIE_SECURE,
                    SESSION_COOKIE_HTTPONLY=config.SESSION_COOKIE_HTTPONLY, SESSION_COOKIE_SAMESITE=config.SESSION_COOKIE_SAMESITE, PERMANENT_SESSION_LIFETIME=config.PERMANENT_SESSION_LIFETIME)
-Base.metadata.create_all(bind=engine)
+try: Base.metadata.create_all(bind=engine)
+except Exception as e: print(f"DB init note: {e}")
 @app.before_request
 def setup_db_session(): g.db = None if request.path.startswith(("/css/", "/js/", "/images/", "/uploads/", "/static/")) or request.path == "/favicon.ico" else SessionLocal()
 @app.teardown_request
@@ -91,7 +93,11 @@ def get_current_user_from_request(db: Session) -> User:
         except Exception: pass
     if not u:
         sid, sem = session.get("user_id"), session.get("user_email")
-        u = db.query(User).filter(User.id == sid).first() if sid else (get_user_by_email(db, email=sem) if sem else None)
+        if sid is not None:
+            try: u = db.query(User).filter(User.id == int(sid)).first()
+            except (TypeError, ValueError): u = None
+        elif sem:
+            u = get_user_by_email(db, email=sem)
     if not u: raise cred_exc
     active_sessions[u.id] = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES); return u
 def get_current_active_user_from_request(db: Session) -> User:
@@ -128,7 +134,12 @@ def register():
     if not ud.email or not ud.password: raise HTTPException(400, "Email and password are required")
     if get_user_by_email(db, ud.email): raise HTTPException(400, "Email already registered")
     lat, lng = get_coordinates_for_city(ud.location) if ud.location else (None, None)
-    u = User(**{k: v for k, v in ud.dict().items() if k != "password"}, latitude=lat, longitude=lng, hashed_password=get_password_hash(ud.password))
+    allowed_cols = {c.name for c in User.__table__.columns} - {"id", "hashed_password"}
+    user_fields = {k: v for k, v in ud.dict().items() if k in allowed_cols}
+    user_fields.setdefault("first_name", "")
+    user_fields.setdefault("last_name", "")
+    user_fields.setdefault("user_type", "buyer")
+    u = User(**user_fields, latitude=lat, longitude=lng, hashed_password=get_password_hash(ud.password))
     db.add(u); db.commit(); db.refresh(u); return to_response(u)
 @app.route("/api/auth/login", methods=["POST"])
 def login():

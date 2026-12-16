@@ -10,7 +10,20 @@ from dotenv import load_dotenv
 # Base paths
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BACKEND_DIR)
-FRONTEND_DIR = os.path.join(PROJECT_ROOT, "frontend")
+
+# Auto-detect frontend directory across local dev ('frontend') and cPanel ('pp.2lz.in')
+_env_frontend = os.getenv("FRONTEND_DIR")
+_frontend_candidates = [
+    _env_frontend,
+    os.path.join(PROJECT_ROOT, "frontend"),
+    os.path.join(PROJECT_ROOT, "pp.2lz.in"),
+    os.path.join(PROJECT_ROOT, "public_html", "pp.2lz.in"),
+    os.path.join(PROJECT_ROOT, "public_html"),
+]
+FRONTEND_DIR = next(
+    (p for p in _frontend_candidates if p and os.path.isdir(p)),
+    os.path.join(PROJECT_ROOT, "frontend"),
+)
 CSS_DIR = os.path.join(FRONTEND_DIR, "css")
 JS_DIR = os.path.join(FRONTEND_DIR, "js")
 IMAGES_DIR = os.path.join(FRONTEND_DIR, "images")

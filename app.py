@@ -472,7 +472,10 @@ def get_lead_analytics():
 
 @app.route("/api/market-trends", methods=["GET"])
 def get_market_trends():
-    now = datetime.now(); rng = random.Random((now.year * 100000) + (now.month * 1000) + (now.day * 24) + now.hour)
+    now = datetime.now()
+    is_manual_refresh = request.args.get("refresh") in ("1", "true", "yes")
+    seed = int(now.timestamp() * 1000) if is_manual_refresh else ((now.year * 100000) + (now.month * 1000) + (now.day * 24) + now.hour)
+    rng = random.Random(seed)
     hubs = [("🇦🇪", "Dubai, UAE", "Palm Jumeirah, Downtown, Dubai Hills", "$", 1120, (-20, 30), 18.4, (-0.6, 0.8), 8.6, (-0.3, 0.3), 24, (-3, 3), ["Very Bullish", "Aggressive Capital Inflow"], None), ("🇮🇳", "Bangalore, India", "Indiranagar, Whitefield, North Airport Corridor", "$", 295, (-6, 10), 14.2, (-0.5, 0.7), 7.8, (-0.2, 0.3), 18, (-2, 2), ["Bullish", "High Expansion", "Tech Wealth Inflow"], 24500),
             ("🇬🇧", "London, UK", "Mayfair, Kensington, Belgravia", "£", 2450, (-35, 45), 6.8, (-0.4, 0.5), 5.4, (-0.2, 0.2), 42, (-3, 4), ["Stable Safe-Haven", "Institutional Anchor"], None), ("🇺🇸", "Miami, USA", "Brickell, Coconut Grove, Star Island", "$", 1450, (-25, 35), 12.1, (-0.5, 0.6), 6.9, (-0.2, 0.3), 31, (-2, 3), ["Bullish", "Wealth Migration"], None),
             ("🇸🇬", "Singapore", "District 9, Marina Bay, Sentosa Cove", "S$", 3200, (-40, 50), 7.5, (-0.3, 0.4), 4.8, (-0.2, 0.2), 38, (-3, 3), ["Capital Preservation", "Private Banking Hub"], None), ("🇫🇷", "Paris, France", "Golden Triangle, 8th Arrondissement, Le Marais", "€", 1820, (-25, 35), 8.3, (-0.4, 0.5), 5.1, (-0.2, 0.2), 35, (-2, 3), ["Trophy Acquisition", "Resilient Luxury"], None)]
@@ -481,7 +484,19 @@ def get_market_trends():
         pd = rng.randint(*sqv); pv, yoy, yld, days = bsq + pd, round(byoy + rng.uniform(*yv), 1), round(byld + rng.uniform(*yval), 1), max(10, bdays + rng.randint(*dv))
         gh.append({"flag": flag, "city": f"{flag} {city}", "corridors": corr, "avg_price_sqft": f"${pv:,} (₹{int(inr_b + pd * 83):,}/sqft)" if inr_b else f"{curr}{pv:,}", "yoy_appreciation": f"{'+' if yoy >= 0 else ''}{yoy}%", "yoy_positive": yoy >= 0, "rental_yield": f"{yld:.1f}%", "liquidity_velocity": f"{'High' if days < 32 else ('Moderate' if days < 45 else 'Stable')} ({days} days)", "sentiment": rng.choice(sents)})
     nxt = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-    return to_response({"as_of": f"Live Hourly Benchmark • {now.strftime('%b %Y')}", "hourly_update_interval": 3600, "last_updated": now.strftime("%I:%M %p"), "last_updated_date": now.strftime("%d %b %Y"), "next_update_in_seconds": max(0, int((nxt - now).total_seconds())), "next_update_time": nxt.strftime("%I:%M %p"), "hour_cycle": now.strftime("%Y-%m-%d %H:00"), "global_hubs": gh, "quarterly_reports": [{"title": "2026 Global Ultra-Prime Wealth & Real Estate Report", "tag": "Macro Wealth Index", "read_time": "12 min read", "date": "October 2026", "summary": "Analyzing capital flight patterns and residential tech corridors.", "download_url": "#"}, {"title": "Cross-Border NRI & Foreign Acquisition Dossier", "tag": "FEMA & Tax Compliance", "read_time": "15 min read", "date": "September 2026", "summary": "Remote Embassy POA registration and Form 15CA/CB fast-track.", "download_url": "#"}, {"title": "Golden Visa & Sovereign Residency Benchmark", "tag": "Global Mobility", "read_time": "9 min read", "date": "August 2026", "summary": "Comparative breakdown of real estate acquisition thresholds.", "download_url": "#"}]})
+    return to_response({
+        "as_of": f"Simulated Hourly Benchmark • {now.strftime('%b %Y')}",
+        "is_sample_data": True,
+        "data_source": "Simulated Benchmark Model (Sample Data)",
+        "hourly_update_interval": 3600,
+        "last_updated": now.strftime("%I:%M:%S %p") if is_manual_refresh else now.strftime("%I:%M %p"),
+        "last_updated_date": now.strftime("%d %b %Y"),
+        "next_update_in_seconds": max(1, int((nxt - now).total_seconds())),
+        "next_update_time": nxt.strftime("%I:%M %p"),
+        "hour_cycle": now.strftime("%Y-%m-%d %H:00"),
+        "global_hubs": gh,
+        "quarterly_reports": [{"title": "2026 Global Ultra-Prime Wealth & Real Estate Report", "tag": "Macro Wealth Index", "read_time": "12 min read", "date": "October 2026", "summary": "Analyzing capital flight patterns and residential tech corridors.", "download_url": "#"}, {"title": "Cross-Border NRI & Foreign Acquisition Dossier", "tag": "FEMA & Tax Compliance", "read_time": "15 min read", "date": "September 2026", "summary": "Remote Embassy POA registration and Form 15CA/CB fast-track.", "download_url": "#"}, {"title": "Golden Visa & Sovereign Residency Benchmark", "tag": "Global Mobility", "read_time": "9 min read", "date": "August 2026", "summary": "Comparative breakdown of real estate acquisition thresholds.", "download_url": "#"}]
+    })
 
 class ChatbotRequest(BaseModel): message: str = ""
 @app.route("/api/ai-concierge-chat", methods=["POST"])

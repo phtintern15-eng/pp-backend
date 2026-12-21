@@ -93,6 +93,8 @@ def serialize_model(obj: Any) -> Any:
             for col in obj.__table__.columns
             if col.name != "hashed_password"
         }
+        if isinstance(res.get("image_url"), str) and res["image_url"].startswith(("/static/images/", "/static/uploads/")):
+            res["image_url"] = res["image_url"][7:]
         if hasattr(obj, "images"): res["images"] = [serialize_model(img) for img in getattr(obj, "images", [])]
         if hasattr(obj, "owner") and getattr(obj, "owner", None):
             ow = obj.owner; fn = f"{getattr(ow, 'first_name', '') or ''} {getattr(ow, 'last_name', '') or ''}".strip() or getattr(ow, "email", "Verified Owner")
@@ -183,7 +185,15 @@ def get_coordinates_for_city(city: Optional[str]): return {"bangalore": (12.9716
 @app.route("/static/<folder>/<path:filename>")
 def serve_asset(folder, filename):
     d = {"css": CSS_DIR, "styles": CSS_DIR, "js": JS_DIR, "images": IMAGES_DIR, "uploads": UPLOADS_DIR}.get(folder)
-    return send_from_directory(d, filename) if (d and os.path.exists(os.path.join(d, filename))) else ("Not Found", 404)
+    if d and os.path.exists(os.path.join(d, filename)):
+        return send_from_directory(d, filename)
+    sub = "css" if folder == "styles" else folder
+    if sub in {"css", "js", "images", "uploads"}:
+        for base in getattr(config, "FRONTEND_CANDIDATES", ()):
+            cand = os.path.join(base, sub) if base else ""
+            if cand and os.path.exists(os.path.join(cand, filename)):
+                return send_from_directory(cand, filename)
+    return ("Not Found", 404)
 @app.route("/favicon.ico")
 def favicon(): return send_from_directory(IMAGES_DIR, "favicon.ico", mimetype="image/vnd.microsoft.icon")
 PAGES = [("", "index.html"), ("about", "about.html"), ("foreign-investors", "foreign_investors.html"), ("foreign-buyers", "foreign_investors.html"), ("property", "properties.html"), ("properties", "properties.html"), ("pricing", "pricing.html"), ("service", "service.html"), ("service-requests", "service_requests.html"), ("service_requests", "service_requests.html"), ("investment-dashboard", "investment_dashboard.html"), ("owner-profile", "owner_profile.html"), ("consultant-profile", "consultant_profile.html"), ("admin-dashboard", "admin_dashboard.html"), ("user-dashboard", "user_dashboard.html"), ("analytics", "analytics.html"), ("notifications", "notifications.html"), ("users", "users.html"), ("owners", "owners.html"), ("admin-properties", "admin_properties.html"), ("admin_properties", "admin_properties.html"), ("admin/properties", "admin_properties.html"), ("revenue", "revenue.html"), ("invoices", "invoices.html"), ("reports", "reports.html"), ("maintenance", "maintenance.html"), ("settings", "settings.html"), ("security", "security.html"), ("backup", "settings.html"), ("owner-properties", "owner_profile.html"), ("owner-tenants", "owner_profile.html"), ("login", "login.html"), ("register", "register.html"), ("client-login", "login.html"), ("portal-login", "login.html")]

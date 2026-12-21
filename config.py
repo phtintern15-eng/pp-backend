@@ -35,8 +35,8 @@ _frontend_candidates = [
     os.path.join(PROJECT_ROOT, "public_html"),
 ]
 FRONTEND_DIR = next(
-    (p for p in _frontend_candidates if p and os.path.isdir(p)),
-    os.path.join(PROJECT_ROOT, "frontend"),
+    (p for p in _frontend_candidates if p and os.path.isdir(p) and os.path.isdir(os.path.join(p, "images"))),
+    next((p for p in _frontend_candidates if p and os.path.isdir(p)), os.path.join(PROJECT_ROOT, "frontend")),
 )
 CSS_DIR = os.path.join(FRONTEND_DIR, "css")
 JS_DIR = os.path.join(FRONTEND_DIR, "js")
@@ -96,6 +96,7 @@ class Config:
     PROJECT_ROOT = PROJECT_ROOT
     BACKEND_DIR = BACKEND_DIR
     FRONTEND_DIR = FRONTEND_DIR
+    FRONTEND_CANDIDATES = tuple(p for p in _frontend_candidates if p)
     CSS_DIR = CSS_DIR
     JS_DIR = JS_DIR
     IMAGES_DIR = IMAGES_DIR

@@ -5,11 +5,25 @@ Conforms strictly to Project Structure — Generalized Standard (cPanel-Oriented
 """
 import os
 from datetime import timedelta
+from urllib.parse import quote_plus
 from dotenv import load_dotenv
 
 # Base paths
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BACKEND_DIR)
+
+# Load .env before reading FRONTEND_DIR / environment settings (UTF-8 then latin-1 per cPanel spec)
+env_path = os.path.join(BACKEND_DIR, ".env")
+if os.path.exists(env_path):
+    try:
+        load_dotenv(env_path, encoding="utf-8")
+    except Exception:
+        try:
+            load_dotenv(env_path, encoding="latin-1")
+        except Exception:
+            load_dotenv(env_path)
+else:
+    load_dotenv()
 
 # Auto-detect frontend directory across local dev ('frontend') and cPanel ('pp.2lz.in')
 _env_frontend = os.getenv("FRONTEND_DIR")
@@ -36,19 +50,6 @@ for _dir in (UPLOADS_DIR, CSS_DIR, JS_DIR, IMAGES_DIR):
         os.makedirs(_dir, exist_ok=True)
     except OSError:
         pass
-
-# Load .env with encoding fallback (UTF-8 then latin-1 per cPanel spec)
-env_path = os.path.join(BACKEND_DIR, ".env")
-if os.path.exists(env_path):
-    try:
-        load_dotenv(env_path, encoding="utf-8")
-    except Exception:
-        try:
-            load_dotenv(env_path, encoding="latin-1")
-        except Exception:
-            load_dotenv(env_path)
-else:
-    load_dotenv()
 
 
 class Config:
@@ -86,6 +87,11 @@ class Config:
     DB_POOL_RECYCLE = int(os.getenv("DB_POOL_RECYCLE", "280"))
     DB_POOL_PRE_PING = True
 
+    # Redis Configuration (Fail-open if disabled or unreachable)
+    REDIS_ENABLED = os.getenv("REDIS_ENABLED", "true").lower() in ("true", "1", "yes")
+    REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
+    REDIS_KEY_PREFIX = os.getenv("REDIS_KEY_PREFIX", "pp:")
+
     # Directories
     PROJECT_ROOT = PROJECT_ROOT
     BACKEND_DIR = BACKEND_DIR
@@ -104,7 +110,7 @@ class Config:
         if cls.DB_TYPE == "sqlite":
             return f"sqlite:///{cls.SQLITE_PATH}"
         return (
-            f"mysql+pymysql://{cls.MYSQL_USER}:{cls.MYSQL_PASSWORD}@"
+            f"mysql+pymysql://{quote_plus(cls.MYSQL_USER)}:{quote_plus(cls.MYSQL_PASSWORD)}@"
             f"{cls.MYSQL_HOST}:{cls.MYSQL_PORT}/{cls.MYSQL_DB}"
         )
 

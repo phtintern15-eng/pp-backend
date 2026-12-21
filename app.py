@@ -1,5 +1,5 @@
 # Prime Property Platform - Pure Flask WSGI Web Application
-import json, os, random, re, sys, time, traceback, bcrypt
+import hashlib, json, os, random, re, sys, time, traceback, uuid, bcrypt
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from flask import Flask, g, jsonify, make_response, request, send_from_directory, session
@@ -14,6 +14,19 @@ for p in (os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.di
 from config import config
 from database import Base, SessionLocal, engine
 from models import Client, ConsultantProfile, Consultation, ConsultationRequest, Lead, Property, PropertyImage, Service, ServiceRequest, User, UserSession, VisitorInfo
+from redis_cache import (
+    cache_delete,
+    cache_delete_prefix,
+    cache_get_json,
+    cache_set_json,
+    check_rate_limit,
+    get_online_user_ids,
+    get_online_users_count,
+    is_token_revoked,
+    mark_user_online,
+    remove_user_online,
+    revoke_token,
+)
 from schemas import (BaseModel, ClientCreate, ClientUpdate, ConsultantProfileUpdate, ConsultationCreate, ConsultationRequestCreate,
                      LeadCreate, LeadUpdate, PropertyCreate, PropertyUpdate, ServiceCreate, ServiceRequestCreate, ServiceRequestUpdate, ServiceUpdate, TokenData, UserCreate, UserUpdate)
 active_sessions: Dict[int, datetime] = {}
@@ -52,17 +65,39 @@ def handle_custom_http(exc):
     _rb(); d = getattr(exc, "detail", None) or getattr(exc, "description", str(exc)); r = jsonify({"detail": d, "error": d}); r.status_code = getattr(exc, "status_code", 400); r.headers.update(getattr(exc, "headers", None) or {}); return r
 @app.errorhandler(Exception)
 def handle_unexpected(exc): _rb(); traceback.print_exc(); d = getattr(exc, "description", None) or str(exc) or "Internal Server Error"; return jsonify({"detail": d, "error": d}), 500
+def _enum_str(val: Any, default: str = "") -> str:
+    if val is None:
+        return default
+    return getattr(val, "value", str(val))
+
+def _parse_iso_dt(val: Any) -> Optional[datetime]:
+    if isinstance(val, datetime):
+        return val
+    if not val or not isinstance(val, str):
+        return None
+    try:
+        return datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
 def serialize_model(obj: Any) -> Any:
     if obj is None or isinstance(obj, (int, float, str, bool)): return obj
     if isinstance(obj, datetime): return obj.isoformat()
     if hasattr(obj, "dict") and callable(obj.dict): return serialize_model(obj.dict())
     if hasattr(obj, "to_dict") and callable(obj.to_dict): return serialize_model(obj.to_dict())
     if hasattr(obj, "__table__"):
-        res = {col.name: getattr(obj, col.name).isoformat() if isinstance(getattr(obj, col.name), datetime) else (getattr(obj, col.name).value if hasattr(getattr(obj, col.name), "value") else getattr(obj, col.name)) for col in obj.__table__.columns}
+        res = {
+            col.name: getattr(obj, col.name).isoformat()
+            if isinstance(getattr(obj, col.name), datetime)
+            else _enum_str(getattr(obj, col.name)) if hasattr(getattr(obj, col.name), "value") else getattr(obj, col.name)
+            for col in obj.__table__.columns
+            if col.name != "hashed_password"
+        }
         if hasattr(obj, "images"): res["images"] = [serialize_model(img) for img in getattr(obj, "images", [])]
         if hasattr(obj, "owner") and getattr(obj, "owner", None):
             ow = obj.owner; fn = f"{getattr(ow, 'first_name', '') or ''} {getattr(ow, 'last_name', '') or ''}".strip() or getattr(ow, "email", "Verified Owner")
-            res.update({"owner_name": fn, "owner_email": getattr(ow, "email", None), "owner_phone": getattr(ow, "phone_number", None), "owner_type": getattr(ow, "user_type", "owner"), "owner": {"id": getattr(ow, "id", None), "name": fn, "email": getattr(ow, "email", None), "phone_number": getattr(ow, "phone_number", None), "user_type": getattr(ow, "user_type", "owner")}})
+            ow_phone = getattr(ow, "phone_number", None) or getattr(ow, "phone", None)
+            res.update({"owner_name": fn, "owner_email": getattr(ow, "email", None), "owner_phone": ow_phone, "owner_type": _enum_str(getattr(ow, "user_type", None), "owner"), "owner": {"id": getattr(ow, "id", None), "name": fn, "email": getattr(ow, "email", None), "phone_number": ow_phone, "user_type": _enum_str(getattr(ow, "user_type", None), "owner")}})
         return res
     if isinstance(obj, dict): return {k: serialize_model(v) for k, v in obj.items()}
     return [serialize_model(x) for x in obj] if isinstance(obj, (list, tuple, set)) else str(obj)
@@ -71,13 +106,44 @@ def verify_password(plain: str, hashed: str) -> bool:
     try: return bool(plain and hashed) and bcrypt.checkpw(plain.encode("utf-8")[:72], hashed.encode("utf-8")) or False
     except Exception: return False
 def get_password_hash(plain: str) -> str: return bcrypt.hashpw(plain.encode("utf-8")[:72], bcrypt.gensalt()).decode("utf-8")
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str: return jwt.encode(dict(data, exp=datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))), SECRET_KEY, algorithm=ALGORITHM)
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    return jwt.encode(
+        dict(data, jti=uuid.uuid4().hex, exp=datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))),
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
 def verify_token(token: str, cred_exc: HTTPException) -> TokenData:
     try:
         sub = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM]).get("sub")
         if sub: return TokenData(email=sub)
     except JWTError: pass
     raise cred_exc
+def _extract_request_token() -> Optional[str]:
+    ah = request.headers.get("Authorization", "")
+    if ah.startswith("Bearer "):
+        tok = ah[7:].strip()
+        if tok:
+            return tok
+    return request.cookies.get("access_token") or None
+def _record_user_online(user_id: int) -> None:
+    active_sessions[user_id] = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    mark_user_online(user_id, ttl_seconds=900)
+def _enforce_rate_limit(scope: str, limit: int, window_seconds: int, identifier: str = "") -> None:
+    ip = (request.remote_addr or "unknown").strip()
+    ident = f":{identifier}" if identifier else ""
+    allowed, retry_after = check_rate_limit(f"{scope}:{ip}{ident}", limit, window_seconds)
+    if not allowed:
+        raise HTTPException(429, f"Too many requests. Please try again in {retry_after} seconds.", {"Retry-After": str(retry_after)})
+def _invalidate_property_caches(prop_id: Optional[int] = None) -> None:
+    cache_delete_prefix("props:list:")
+    cache_delete_prefix("market_trends:")
+    cache_delete("admin:stats", "admin:prop_dist", "admin:revenue")
+    if prop_id is not None:
+        cache_delete(f"props:item:{prop_id}")
+def _invalidate_consultant_caches() -> None:
+    cache_delete("consultants:list", "admin:stats", "admin:consultants")
+def _invalidate_admin_caches() -> None:
+    cache_delete_prefix("admin:")
 def get_user_by_email(db: Session, email: str) -> Optional[User]:
     if not email: return None
     c = str(email).strip()
@@ -85,10 +151,11 @@ def get_user_by_email(db: Session, email: str) -> Optional[User]:
 def authenticate_user(db: Session, email: str, password: str) -> Optional[User]:
     u = get_user_by_email(db, email); return u if (u and verify_password(password, u.hashed_password)) else None
 def get_current_user_from_request(db: Session) -> User:
-    ah, tok = request.headers.get("Authorization", ""), None
-    tok = ah[7:].strip() if ah.startswith("Bearer ") else request.cookies.get("access_token")
+    tok = _extract_request_token()
     cred_exc, u = HTTPException(401, "Could not validate credentials", {"WWW-Authenticate": "Bearer"}), None
     if tok:
+        if is_token_revoked(tok):
+            raise cred_exc
         try: u = get_user_by_email(db, email=verify_token(tok, cred_exc).email)
         except Exception: pass
     if not u:
@@ -99,7 +166,7 @@ def get_current_user_from_request(db: Session) -> User:
         elif sem:
             u = get_user_by_email(db, email=sem)
     if not u: raise cred_exc
-    active_sessions[u.id] = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES); return u
+    _record_user_online(u.id); return u
 def get_current_active_user_from_request(db: Session) -> User:
     u = get_current_user_from_request(db)
     if not u.is_active: raise HTTPException(400, "Inactive user")
@@ -128,58 +195,84 @@ def serve_page(page_file: str):
 for r, pf in PAGES: app.add_url_rule(f"/{r}" if r else "/", f"page_{r or 'root'}", (lambda p=pf: serve_page(p)))
 @app.route("/<path:p>.html")
 def fallback_html(p): return serve_page(f"{p}.html")
-@app.route("/api/auth/register", methods=["POST"])
+@app.route("/api/auth/register", methods=["POST"], strict_slashes=False)
 def register():
+    _enforce_rate_limit("register", 10, 300)
     db, ud = g.db, UserCreate(**(request.get_json(silent=True) or {}))
-    if not ud.email or not ud.password: raise HTTPException(400, "Email and password are required")
-    if get_user_by_email(db, ud.email): raise HTTPException(400, "Email already registered")
+    email = (ud.email or "").strip()
+    if not email or not ud.password: raise HTTPException(400, "Email and password are required")
+    if get_user_by_email(db, email): raise HTTPException(400, "Email already registered")
     lat, lng = get_coordinates_for_city(ud.location) if ud.location else (None, None)
-    allowed_cols = {c.name for c in User.__table__.columns} - {"id", "hashed_password"}
-    user_fields = {k: v for k, v in ud.dict().items() if k in allowed_cols}
-    user_fields.setdefault("first_name", "")
-    user_fields.setdefault("last_name", "")
-    user_fields.setdefault("user_type", "buyer")
+    allowed_cols = {c.name for c in User.__table__.columns} - {"id", "hashed_password", "is_admin", "is_active", "latitude", "longitude", "created_at", "updated_at"}
+    user_fields = {k: v for k, v in ud.dict().items() if k in allowed_cols and v is not None}
+    user_fields["email"] = email
+    user_fields["first_name"] = str(user_fields.get("first_name") or "").strip()
+    user_fields["last_name"] = str(user_fields.get("last_name") or "").strip()
+    if user_fields.get("phone"):
+        user_fields["phone"] = str(user_fields["phone"]).strip()[:20]
+    raw_type = _enum_str(user_fields.get("user_type"), "buyer").strip().lower()
+    user_fields["user_type"] = raw_type if raw_type in {"buyer", "owner", "consultant"} else "buyer"
     u = User(**user_fields, latitude=lat, longitude=lng, hashed_password=get_password_hash(ud.password))
-    db.add(u); db.commit(); db.refresh(u); return to_response(u)
-@app.route("/api/auth/login", methods=["POST"])
+    db.add(u); db.commit(); db.refresh(u)
+    _invalidate_admin_caches()
+    if user_fields["user_type"] == "consultant":
+        _invalidate_consultant_caches()
+    return to_response(u)
+@app.route("/api/auth/login", methods=["POST"], strict_slashes=False)
 def login():
     db, d = g.db, request.get_json(silent=True) or {}
-    u = authenticate_user(db, (d.get("email") or "").strip(), d.get("password") or "")
+    login_email = (d.get("email") or "").strip()
+    _enforce_rate_limit("login", 15, 60, login_email.lower())
+    u = authenticate_user(db, login_email, d.get("password") or "")
     if not u: raise HTTPException(401, "Incorrect email or password", {"WWW-Authenticate": "Bearer"})
-    exp_delta = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES); tok, exp = create_access_token({"sub": u.email}, exp_delta), datetime.utcnow() + exp_delta; active_sessions[u.id] = exp; set_user_flask_session(u)
+    exp_delta = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES); tok, exp = create_access_token({"sub": u.email}, exp_delta), datetime.utcnow() + exp_delta; _record_user_online(u.id); set_user_flask_session(u)
     try: db.add(UserSession(user_id=u.id, session_token=tok, ip_address=request.remote_addr, user_agent=(request.headers.get("User-Agent") or "")[:255], expires_at=exp, is_active=True)); db.commit()
     except Exception as e: print(f"UserSession DB note: {e}")
     resp = make_response(jsonify({"access_token": tok, "token_type": "bearer", "user": {"id": u.id, "email": u.email, "first_name": u.first_name, "last_name": u.last_name, "user_type": get_user_type_str(u), "is_admin": bool(u.is_admin)}}))
     resp.set_cookie("access_token", tok, max_age=ACCESS_TOKEN_EXPIRE_MINUTES*60, httponly=False, samesite="Lax", path="/"); return resp
-@app.route("/api/auth/login-form", methods=["POST"])
+@app.route("/api/auth/login-form", methods=["POST"], strict_slashes=False)
 def login_form():
-    u = authenticate_user(g.db, request.form.get("username"), request.form.get("password"))
+    uname = (request.form.get("username") or "").strip()
+    _enforce_rate_limit("login_form", 15, 60, uname.lower())
+    u = authenticate_user(g.db, uname, request.form.get("password"))
     if not u: raise HTTPException(401, "Incorrect email or password", {"WWW-Authenticate": "Bearer"})
-    tok = create_access_token({"sub": u.email}); active_sessions[u.id] = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES); set_user_flask_session(u); return to_response({"access_token": tok, "token_type": "bearer"})
-@app.route("/api/auth/session", methods=["GET"])
+    tok = create_access_token({"sub": u.email}); _record_user_online(u.id); set_user_flask_session(u); return to_response({"access_token": tok, "token_type": "bearer"})
+@app.route("/api/auth/session", methods=["GET"], strict_slashes=False)
 def get_session_status():
     try:
         u = get_current_user_from_request(g.db)
         return to_response({"authenticated": True, "session_active": True, "user": {"id": u.id, "email": u.email, "first_name": u.first_name, "last_name": u.last_name, "user_type": get_user_type_str(u), "is_admin": bool(u.is_admin), "is_active": bool(u.is_active), "company": u.company, "location": u.location}})
     except HTTPException: return to_response({"authenticated": False, "session_active": False, "user": None})
-@app.route("/api/auth/logout", methods=["POST", "GET"])
+@app.route("/api/auth/logout", methods=["POST", "GET"], strict_slashes=False)
 def logout():
-    uid = session.get("user_id") or (getattr(g, "db", None) and getattr(get_current_user_from_request(g.db), "id", None) if session.get("user_id") is None else None)
+    tok = _extract_request_token()
+    uid = None
+    if getattr(g, "db", None):
+        try:
+            uid = get_current_user_from_request(g.db).id
+        except HTTPException:
+            uid = None
+    if uid is None:
+        uid = session.get("user_id")
+    if tok:
+        revoke_token(tok, ACCESS_TOKEN_EXPIRE_MINUTES * 60)
     if uid:
         active_sessions.pop(uid, None)
+        remove_user_online(uid)
         try: g.db.query(UserSession).filter(UserSession.user_id == uid, UserSession.is_active == True).update({"is_active": False}); g.db.commit()
         except Exception: pass
     session.clear(); resp = make_response(jsonify({"message": "Successfully logged out", "status": "logged_out"}))
     resp.delete_cookie("access_token", path="/"); resp.delete_cookie(app.config.get("SESSION_COOKIE_NAME", "prime_session"), path="/"); return resp
 @app.route("/api/visitor-info", methods=["POST"])
 def create_visitor_info():
+    _enforce_rate_limit("visitor", 20, 60)
     d = request.get_json(silent=True) or {}; v = VisitorInfo(full_name=d.get("full_name") or d.get("name") or d.get("fullName") or "Anonymous Inquirer", email=d.get("email") or "inquiry@primeproperties.com", phone=d.get("phone") or "", looking_for=d.get("looking_for") or "")
     g.db.add(v); g.db.commit(); g.db.refresh(v); return to_response(v)
 @app.route("/api/user/dashboard-summary", methods=["GET"])
 def get_user_dashboard_summary():
     db, u = g.db, get_current_user_from_request(g.db)
     u_cons, u_reqs = db.query(Consultation).filter(Consultation.user_id == u.id).all(), db.query(ServiceRequest).filter(ServiceRequest.user_id == u.id).all()
-    curated = [{"id": p.id, "title": p.title, "price": p.price, "city": p.city, "state": p.state, "bedrooms": p.bedrooms, "bathrooms": p.bathrooms, "square_feet": p.area_sqft, "area_sqft": p.area_sqft, "property_type": get_user_type_str(p), "featured_image": p.images[0].image_url if p.images else "/images/luxury_villa.png"} for p in db.query(Property).filter(Property.is_available == True).order_by(Property.created_at.desc()).limit(6).all()]
+    curated = [{"id": p.id, "title": p.title, "price": p.price, "city": p.city, "state": p.state, "bedrooms": p.bedrooms, "bathrooms": p.bathrooms, "square_feet": p.area_sqft, "area_sqft": p.area_sqft, "property_type": _enum_str(p.property_type, "RESIDENTIAL"), "featured_image": p.images[0].image_url if p.images else "/images/luxury_villa.png"} for p in db.query(Property).filter(Property.is_available == True).order_by(Property.created_at.desc()).limit(6).all()]
     return to_response({"user": {"id": u.id, "first_name": u.first_name, "last_name": u.last_name, "email": u.email, "phone": u.phone or "", "user_type": get_user_type_str(u), "location": u.location or "", "is_admin": u.is_admin}, "stats": {"active_inquiries": len(u_cons), "service_requests": len(u_reqs), "available_properties": db.query(Property).filter(Property.is_available == True).count(), "portfolio_status": "VIP Premium Client"}, "recent_consultations": [{"id": c.id, "company": c.company or "Private Investor", "budget": c.budget or "Flexible", "timeline": c.timeline or "Immediate", "status": c.status or "In Review", "created_at": c.created_at.isoformat() if getattr(c, "created_at", None) else None} for c in u_cons[:5]], "recent_service_requests": [{"id": r.id, "service_type": r.service_type, "status": r.status, "preferred_date": r.scheduled_date.isoformat() if getattr(r, "scheduled_date", None) else None, "notes": r.description or ""} for r in u_reqs[:5]], "curated_listings": curated})
 @app.route("/api/users/me", methods=["GET", "PUT", "DELETE"])
 def current_user_route():
@@ -192,19 +285,36 @@ def current_user_route():
 @app.route("/api/users", methods=["GET"], strict_slashes=False)
 def get_all_users():
     db, now, res = g.db, datetime.utcnow(), []; get_current_user_from_request(db)
+    redis_online = get_online_user_ids()
     for u in db.query(User).filter(User.user_type != "admin", User.is_admin == False).offset(request.args.get("skip", 0, type=int)).limit(request.args.get("limit", 100, type=int)).all():
-        is_on = (u.id in active_sessions and active_sessions[u.id] >= now) or bool(db.query(UserSession).filter(UserSession.user_id == u.id, UserSession.is_active == True, UserSession.expires_at >= now).first())
+        if redis_online is not None:
+            is_on = u.id in redis_online
+        else:
+            is_on = (u.id in active_sessions and active_sessions[u.id] >= now) or bool(db.query(UserSession).filter(UserSession.user_id == u.id, UserSession.is_active == True, UserSession.expires_at >= now).first())
         res.append(dict({c.name: getattr(u, c.name).isoformat() if isinstance(getattr(u, c.name), datetime) else getattr(u, c.name) for c in u.__table__.columns if c.name != "hashed_password"}, is_online=is_on, session_status="online" if is_on else "offline"))
     return to_response(res)
 @app.route("/api/admin/users", methods=["POST"])
 def create_user_by_admin():
     db, u, d = g.db, require_admin(), UserCreate(**(request.get_json(silent=True) or {}))
     if get_user_type_str(u) != "admin": raise HTTPException(403, "Access denied. Admin access only.")
-    if get_user_by_email(db, d.email): raise HTTPException(400, "Email already registered")
+    email = (d.email or "").strip()
+    if not email or not d.password: raise HTTPException(400, "Email and password are required")
+    if get_user_by_email(db, email): raise HTTPException(400, "Email already registered")
     if d.user_type == "admin": raise HTTPException(403, "Cannot create admin users through this endpoint")
     lat, lng = get_coordinates_for_city(d.location) if d.location else (None, None)
-    new_u = User(**{k: v for k, v in d.dict().items() if k != "password"}, latitude=lat, longitude=lng, hashed_password=get_password_hash(d.password), is_active=True)
-    db.add(new_u); db.commit(); db.refresh(new_u); return to_response(new_u)
+    allowed_cols = {c.name for c in User.__table__.columns} - {"id", "hashed_password", "is_admin", "is_active", "latitude", "longitude", "created_at", "updated_at"}
+    fields = {k: v for k, v in d.dict().items() if k in allowed_cols and v is not None}
+    fields["email"] = email
+    fields["first_name"] = str(fields.get("first_name") or "").strip()
+    fields["last_name"] = str(fields.get("last_name") or "").strip()
+    if fields.get("phone"):
+        fields["phone"] = str(fields["phone"]).strip()[:20]
+    new_u = User(**fields, latitude=lat, longitude=lng, hashed_password=get_password_hash(d.password), is_active=True)
+    db.add(new_u); db.commit(); db.refresh(new_u)
+    _invalidate_admin_caches()
+    if _enum_str(new_u.user_type).lower() == "consultant":
+        _invalidate_consultant_caches()
+    return to_response(new_u)
 @app.route("/api/admin/users/<int:user_id>", methods=["PUT", "DELETE"])
 def modify_user_by_admin(user_id):
     db, u, target = g.db, require_admin(), g.db.query(User).get(user_id)
@@ -214,11 +324,15 @@ def modify_user_by_admin(user_id):
     if request.method == "DELETE":
         for p in db.query(Property).filter(Property.owner_id == user_id): db.query(PropertyImage).filter(PropertyImage.property_id == p.id).delete(); db.delete(p)
         for M in (Consultation, ServiceRequest, ConsultantProfile): db.query(M).filter(M.user_id == user_id).delete()
-        db.delete(target); db.commit(); return to_response({"message": "User deleted successfully"})
+        db.delete(target); db.commit()
+        _invalidate_property_caches(); _invalidate_consultant_caches(); _invalidate_admin_caches()
+        return to_response({"message": "User deleted successfully"})
     d = UserUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True)
     if "email" in d and d["email"] != target.email and db.query(User).filter(User.email == d["email"], User.id != user_id).first(): raise HTTPException(400, "Email already registered")
     for k, v in d.items(): setattr(target, k, v)
-    db.commit(); db.refresh(target); return to_response(target)
+    db.commit(); db.refresh(target)
+    _invalidate_consultant_caches(); _invalidate_admin_caches()
+    return to_response(target)
 @app.route("/api/admin/users/stats", methods=["GET"])
 def get_admin_users_stats():
     db, u = g.db, require_admin()
@@ -241,7 +355,8 @@ def get_owner_properties(): return to_response(g.db.query(Property).filter(Prope
 def get_owner_stats():
     u = check_role("owner")
     props = g.db.query(Property).filter(Property.owner_id == u.id).all(); tot, tot_val = len(props), sum((p.price for p in props if p.price))
-    return to_response({"total_properties": tot, "total_value": tot_val, "available_properties": len([p for p in props if p.is_available]), "avg_property_value": tot_val / tot if tot else 0, "properties_by_type": {"residential": len([p for p in props if p.property_type == "residential"]), "commercial": len([p for p in props if p.property_type == "commercial"]), "office": len([p for p in props if p.property_type == "office"])}})
+    pt_vals = [_enum_str(p.property_type).lower() for p in props]
+    return to_response({"total_properties": tot, "total_value": tot_val, "available_properties": len([p for p in props if p.is_available]), "avg_property_value": tot_val / tot if tot else 0, "properties_by_type": {"residential": pt_vals.count("residential"), "commercial": pt_vals.count("commercial"), "office": pt_vals.count("office")}})
 @app.route("/api/owner/contact-info", methods=["GET"])
 def get_owner_contact_info():
     u = check_role("owner")
@@ -251,46 +366,93 @@ def get_owner_contact_info():
 def properties_root():
     db = g.db
     if request.method == "POST":
-        u, pd = get_current_user_from_request(db), PropertyCreate(**(request.get_json(silent=True) or {})).dict()
-        imgs, prop = pd.pop("image_urls", []) or [], Property(**pd, owner_id=u.id); db.add(prop); db.commit(); db.refresh(prop)
+        u, raw_pd = get_current_user_from_request(db), PropertyCreate(**(request.get_json(silent=True) or {})).dict()
+        imgs = raw_pd.pop("image_urls", []) or []
+        req_owner = raw_pd.pop("owner_id", None)
+        owner_id = int(req_owner) if (req_owner is not None and is_admin_or_staff(u)) else u.id
+        allowed_cols = {c.name for c in Property.__table__.columns} - {"id", "owner_id", "created_at", "updated_at"}
+        pd = {k: v for k, v in raw_pd.items() if k in allowed_cols and v is not None}
+        pd.setdefault("zip_code", "00000")
+        if not str(pd.get("zip_code") or "").strip():
+            pd["zip_code"] = "00000"
+        if isinstance(pd.get("property_type"), str):
+            pt_up = pd["property_type"].strip().upper()
+            if pt_up in {"RESIDENTIAL", "COMMERCIAL", "OFFICE"}:
+                pd["property_type"] = pt_up
+        prop = Property(**pd, owner_id=owner_id); db.add(prop); db.commit(); db.refresh(prop)
         for idx, iu in enumerate(imgs): (db.add(PropertyImage(property_id=prop.id, image_url=iu.strip(), is_primary=idx == 0)) if iu and iu.strip() else None)
         if imgs: db.commit(); db.refresh(prop)
+        _invalidate_property_caches(prop.id)
         return to_response(prop)
+    q_key = hashlib.md5(json.dumps(sorted(request.args.items())).encode("utf-8")).hexdigest()
+    cache_key = f"props:list:{q_key}"
+    if (cached := cache_get_json(cache_key)) is not None:
+        return jsonify(cached)
     q = db.query(Property)
-    for p, c, fn in [("property_type", Property.property_type, lambda q, v: q.filter(c == v)), ("city", Property.city, lambda q, v: q.filter(c.ilike(f"%{v}%"))), ("min_price", Property.price, lambda q, v: q.filter(c >= v)), ("max_price", Property.price, lambda q, v: q.filter(c <= v))]: q = fn(q, request.args.get(p)) if request.args.get(p) else q
-    return to_response(q.order_by(Property.id.desc()).offset(request.args.get("skip", 0, type=int)).limit(request.args.get("limit", 100, type=int)).all())
+    if (pt := request.args.get("property_type")):
+        pt_up = pt.strip().upper()
+        if pt_up in {"RESIDENTIAL", "COMMERCIAL", "OFFICE"}:
+            q = q.filter(Property.property_type == pt_up)
+    if (ct := request.args.get("city")):
+        q = q.filter(Property.city.ilike(f"%{ct}%"))
+    for param, op in [("min_price", lambda v: Property.price >= v), ("max_price", lambda v: Property.price <= v)]:
+        if (raw_v := request.args.get(param)):
+            try:
+                q = q.filter(op(float(raw_v)))
+            except ValueError:
+                pass
+    payload = serialize_model(q.order_by(Property.id.desc()).offset(request.args.get("skip", 0, type=int)).limit(request.args.get("limit", 100, type=int)).all())
+    cache_set_json(cache_key, payload, 180)
+    return jsonify(payload)
 @app.route("/api/properties/my-properties", methods=["GET"])
 def get_my_properties(): return to_response(g.db.query(Property).filter(Property.owner_id == get_current_user_from_request(g.db).id).all())
 @app.route("/api/properties/<int:property_id>", methods=["GET", "PUT", "DELETE"])
 def property_detail(property_id):
+    if request.method == "GET":
+        cache_key = f"props:item:{property_id}"
+        if (cached := cache_get_json(cache_key)) is not None:
+            return jsonify(cached)
     db, prop = g.db, g.db.query(Property).get(property_id)
     if not prop: raise HTTPException(404, "Property not found")
-    if request.method == "GET": return to_response(prop)
+    if request.method == "GET":
+        payload = serialize_model(prop)
+        cache_set_json(f"props:item:{property_id}", payload, 300)
+        return jsonify(payload)
     u = get_current_user_from_request(db)
     if prop.owner_id != u.id and not is_admin_or_staff(u): raise HTTPException(403, "Not enough permissions")
-    if request.method == "DELETE": db.delete(prop); db.commit(); return to_response({"message": "Property deleted successfully"})
+    if request.method == "DELETE":
+        db.query(PropertyImage).filter(PropertyImage.property_id == prop.id).delete()
+        db.query(ServiceRequest).filter(ServiceRequest.property_id == prop.id).update({"property_id": None})
+        db.delete(prop); db.commit()
+        _invalidate_property_caches(property_id)
+        return to_response({"message": "Property deleted successfully"})
     d = PropertyUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True); imgs = d.pop("image_urls", None)
     for k, v in d.items(): setattr(prop, k, v)
     if imgs is not None:
         db.query(PropertyImage).filter(PropertyImage.property_id == prop.id).delete()
         [db.add(PropertyImage(property_id=prop.id, image_url=iu.strip(), is_primary=idx == 0)) for idx, iu in enumerate(imgs) if iu and iu.strip()]
-    db.commit(); db.refresh(prop); return to_response(prop)
+    db.commit(); db.refresh(prop)
+    _invalidate_property_caches(property_id)
+    return to_response(prop)
 @app.route("/api/properties/upload-media", methods=["POST"])
 def upload_property_media():
     u, f = get_current_user_from_request(g.db), request.files.get("file")
     if not f: raise HTTPException(400, "No file uploaded")
     ext = os.path.splitext(f.filename)[1].lower()
     if ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm", ".mov", ".m4v"}: raise HTTPException(400, "Unsupported file format")
-    name = f"{int(time.time())}_{u.id}_{f.filename.replace(' ', '_')}"
+    os.makedirs(UPLOADS_DIR, exist_ok=True)
+    name = f"{int(time.time())}_{u.id}_{os.path.basename(f.filename).replace(' ', '_')}"
     with open(os.path.join(UPLOADS_DIR, name), "wb") as dst: dst.write(f.read())
-    return to_response({"url": f"/static/uploads/{name}", "filename": f.filename, "is_video": ext in {".mp4", ".webm", ".mov", ".m4v"}})
+    return to_response({"url": f"/uploads/{name}", "filename": f.filename, "is_video": ext in {".mp4", ".webm", ".mov", ".m4v"}})
 @app.route("/api/consultations", methods=["GET", "POST"], strict_slashes=False)
 def consultations_root():
     db, u = g.db, get_current_user_from_request(g.db)
     if request.method == "GET": return to_response(db.query(Consultation).filter(Consultation.user_id == u.id).all())
     cd = ConsultationCreate(**(request.get_json(silent=True) or {})).dict()
     cd.update(property_types=str(cd.get("property_types")), challenges=str(cd.get("challenges")), features=str(cd.get("features")), user_id=u.id)
-    c = Consultation(**cd); db.add(c); db.commit(); db.refresh(c); return to_response(c)
+    c = Consultation(**cd); db.add(c); db.commit(); db.refresh(c)
+    _invalidate_admin_caches()
+    return to_response(c)
 @app.route("/api/consultations/<int:cid>", methods=["GET"])
 def get_consultation(cid):
     u, c = get_current_user_from_request(g.db), g.db.query(Consultation).filter(Consultation.id == cid).first()
@@ -305,22 +467,28 @@ def get_all_consultations():
 def update_consultation_status(cid):
     require_admin(); d = request.get_json(silent=True) or {}; st, c = d.get("status") or d.get("new_status") or request.args.get("status") or request.args.get("new_status"), g.db.query(Consultation).get(cid)
     if not c: raise HTTPException(404, "Consultation not found")
-    c.status = st; g.db.commit(); return to_response({"message": f"Consultation status updated to {st}"})
+    c.status = st; g.db.commit()
+    _invalidate_admin_caches()
+    return to_response({"message": f"Consultation status updated to {st}"})
 @app.route("/api/services", methods=["GET", "POST"], strict_slashes=False)
 def services_root():
     db, u = g.db, get_current_user_from_request(g.db)
     if request.method == "GET": return to_response(db.query(ServiceRequest).filter(ServiceRequest.user_id == u.id).all())
     sd = ServiceRequestCreate(**(request.get_json(silent=True) or {})).dict()
-    sr = ServiceRequest(**sd, user_id=u.id); db.add(sr); db.commit(); db.refresh(sr); return to_response(sr)
+    sr = ServiceRequest(**sd, user_id=u.id); db.add(sr); db.commit(); db.refresh(sr)
+    _invalidate_admin_caches()
+    return to_response(sr)
 @app.route("/api/services/<int:sid>", methods=["GET", "PUT", "DELETE"])
 def service_detail(sid):
     db, u = g.db, get_current_user_from_request(g.db); sr = db.query(ServiceRequest).get(sid)
     if not sr or (sr.user_id != u.id and not is_admin_or_staff(u)): raise HTTPException(404, "Service request not found")
     if request.method == "GET": return to_response(sr)
-    if request.method == "DELETE": db.delete(sr); db.commit(); return to_response({"message": "Service request deleted successfully"})
+    if request.method == "DELETE":
+        db.delete(sr); db.commit(); _invalidate_admin_caches()
+        return to_response({"message": "Service request deleted successfully"})
     d = ServiceRequestUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True)
     for k, v in d.items(): setattr(sr, k, v)
-    db.commit(); db.refresh(sr); return to_response(sr)
+    db.commit(); db.refresh(sr); _invalidate_admin_caches(); return to_response(sr)
 @app.route("/api/services/admin/all", methods=["GET"])
 def get_all_services():
     require_admin(); q = g.db.query(ServiceRequest)
@@ -340,7 +508,9 @@ def consultant_profile():
     if request.method == "GET": return to_response(prof)
     d = ConsultantProfileUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True)
     for k, v in d.items(): setattr(prof, k, v)
-    db.commit(); db.refresh(prof); return to_response(prof)
+    db.commit(); db.refresh(prof)
+    _invalidate_consultant_caches()
+    return to_response(prof)
 @app.route("/api/consultant/stats", methods=["GET"])
 def get_consultant_stats():
     db, u = g.db, check_consultant(); p = db.query(ConsultantProfile).filter(ConsultantProfile.user_id == u.id).first()
@@ -367,14 +537,34 @@ def consultant_leads(lid=None): return crud_consultant(Lead, item_id=lid, create
 @app.route("/api/consultant/services/<int:sid>", methods=["PUT", "DELETE"])
 def consultant_services(sid=None): return crud_consultant(Service, item_id=sid, create_schema=ServiceCreate, update_schema=ServiceUpdate)
 @app.route("/api/consultants", methods=["GET"])
-def get_consultants(): return to_response(g.db.query(User).filter(User.user_type == "consultant").all())
+def get_consultants():
+    cache_key = "consultants:list"
+    if (cached := cache_get_json(cache_key)) is not None:
+        return jsonify(cached)
+    db = g.db
+    consultants = db.query(User).filter(User.user_type == "consultant").all()
+    profiles = {p.user_id: p.specialization for p in db.query(ConsultantProfile).all()}
+    out = []
+    for c in consultants:
+        item = serialize_model(c)
+        item["specialization"] = profiles.get(c.id) or "Luxury Estates"
+        out.append(item)
+    cache_set_json(cache_key, out, 300)
+    return jsonify(out)
 @app.route("/api/consultant/consultation-requests", methods=["GET", "POST"])
 def consultant_requests():
-    db, u = g.db, check_consultant()
-    if request.method == "GET": return to_response(db.query(ConsultationRequest).filter(ConsultationRequest.consultant_id == u.id).order_by(desc(ConsultationRequest.created_at)).all())
-    d = ConsultationRequestCreate(**(request.get_json(silent=True) or {})).dict(); ow = db.query(User).get(d["consultant_id"])
-    if not ow: raise HTTPException(404, "Owner not found")
-    cr = ConsultationRequest(**d, owner_id=ow.id, owner_name=f"{ow.first_name} {ow.last_name}", owner_email=ow.email, owner_phone=ow.phone)
+    db, u = g.db, get_current_user_from_request(g.db)
+    if request.method == "GET":
+        if get_user_type_str(u) == "consultant":
+            return to_response(db.query(ConsultationRequest).filter(ConsultationRequest.consultant_id == u.id).order_by(desc(ConsultationRequest.created_at)).all())
+        return to_response(db.query(ConsultationRequest).filter(ConsultationRequest.owner_id == u.id).order_by(desc(ConsultationRequest.created_at)).all())
+    d = ConsultationRequestCreate(**(request.get_json(silent=True) or {})).dict()
+    cons = db.query(User).get(d.get("consultant_id"))
+    if not cons or get_user_type_str(cons) != "consultant": raise HTTPException(404, "Consultant not found")
+    d["preferred_date"] = _parse_iso_dt(d.get("preferred_date"))
+    allowed_cols = {c.name for c in ConsultationRequest.__table__.columns} - {"id", "owner_id", "owner_name", "owner_email", "owner_phone", "status", "created_at", "updated_at"}
+    fields = {k: v for k, v in d.items() if k in allowed_cols}
+    cr = ConsultationRequest(**fields, owner_id=u.id, owner_name=f"{u.first_name} {u.last_name}".strip(), owner_email=u.email, owner_phone=u.phone)
     db.add(cr); db.commit(); db.refresh(cr); return to_response(cr)
 @app.route("/api/consultant/consultation-requests/<int:rid>", methods=["GET"])
 def get_consultation_request_item(rid):
@@ -388,7 +578,7 @@ def update_cr_action(rid, act):
     if act in ("accept", "reject") and cr.status != "pending": raise HTTPException(400, "Only pending requests can be updated")
     if act == "schedule":
         if cr.status != "accepted": raise HTTPException(400, "Only accepted requests can be scheduled")
-        d = request.get_json(silent=True) or {}; (setattr(cr, "scheduled_date", datetime.fromisoformat(d["scheduled_date"])) if d.get("scheduled_date") else None); (setattr(cr, "scheduled_time", d["scheduled_time"]) if d.get("scheduled_time") else None)
+        d = request.get_json(silent=True) or {}; (setattr(cr, "scheduled_date", _parse_iso_dt(d["scheduled_date"])) if d.get("scheduled_date") else None); (setattr(cr, "scheduled_time", d["scheduled_time"]) if d.get("scheduled_time") else None)
     elif act == "complete" and cr.status != "scheduled": raise HTTPException(400, "Only scheduled consultations can be completed")
     cr.status, cr.updated_at = {"accept": "accepted", "reject": "rejected", "schedule": "scheduled", "complete": "completed"}.get(act, cr.status), func.now()
     db.commit(); return to_response({"message": f"Consultation request {cr.status}"})
@@ -397,8 +587,16 @@ def update_cr_action(rid, act):
 def test_admin_dashboard(): require_admin(); return to_response({"status": "success", "message": "Admin dashboard API is working", "total_users": g.db.query(User).count(), "user_type": get_user_type_str(get_current_user_from_request(g.db))})
 @app.route("/api/admin/dashboard/stats", methods=["GET"])
 def get_admin_dashboard_stats():
-    db, u, tot_u, tot_p = g.db, require_admin(), g.db.query(User).count(), g.db.query(Property).count(); rev = tot_p * 25000
-    return to_response({"total_users": tot_u, "total_owners": db.query(User).filter(User.user_type == "owner").count(), "total_consultants": db.query(User).filter(User.user_type == "consultant").count(), "total_properties": tot_p, "active_properties": db.query(Property).filter(Property.is_available == True).count(), "total_consultations": db.query(Consultation).count(), "pending_consultations": db.query(Consultation).filter(Consultation.status == "pending").count(), "total_service_requests": db.query(ServiceRequest).count(), "pending_service_requests": db.query(ServiceRequest).filter(ServiceRequest.status == "pending").count(), "total_revenue": rev, "monthly_revenue": rev // 12, "growth_rate": 15.4, "active_users": db.query(User).filter(User.is_active == True).count(), "online_users": len(active_sessions), "occupancy_rate": 92.5, "collection_rate": 96.8})
+    db, u = g.db, require_admin()
+    live_online = get_online_users_count()
+    online_cnt = live_online if live_online is not None else len(active_sessions)
+    if (cached := cache_get_json("admin:stats")) is not None:
+        cached["online_users"] = online_cnt
+        return jsonify(cached)
+    tot_u, tot_p = db.query(User).count(), db.query(Property).count(); rev = tot_p * 25000
+    payload = {"total_users": tot_u, "total_owners": db.query(User).filter(User.user_type == "owner").count(), "total_consultants": db.query(User).filter(User.user_type == "consultant").count(), "total_properties": tot_p, "active_properties": db.query(Property).filter(Property.is_available == True).count(), "total_consultations": db.query(Consultation).count(), "pending_consultations": db.query(Consultation).filter(Consultation.status == "pending").count(), "total_service_requests": db.query(ServiceRequest).count(), "pending_service_requests": db.query(ServiceRequest).filter(ServiceRequest.status == "pending").count(), "total_revenue": rev, "monthly_revenue": rev // 12, "growth_rate": 15.4, "active_users": db.query(User).filter(User.is_active == True).count(), "online_users": online_cnt, "occupancy_rate": 92.5, "collection_rate": 96.8}
+    cache_set_json("admin:stats", payload, 30)
+    return jsonify(payload)
 @app.route("/api/admin/dashboard/system-metrics", methods=["GET"])
 def get_system_metrics():
     require_admin(); cpu_p, mem_mb, mem_p, nth, nco, bw_s, bw_r = 0, 0, 0, 1, 0, 0, 0
@@ -423,22 +621,36 @@ def get_admin_dashboard_activity():
 @app.route("/api/admin/dashboard/revenue", methods=["GET"])
 def get_admin_dashboard_revenue():
     db = g.db; require_admin()
+    if (cached := cache_get_json("admin:revenue")) is not None:
+        return jsonify(cached)
     rdata = [{"month": (st := datetime.now().replace(day=1) - timedelta(days=30 * i)).strftime("%b"), "month_full": st.strftime("%B %Y"), "revenue": db.query(Property).filter(Property.created_at >= st, Property.created_at < st + timedelta(days=30)).count() * 1000} for i in range(12)]
     tot, cm = sum((x["revenue"] for x in rdata)), (rdata[-1]["revenue"] if rdata else 0)
     gr = ((cm - rdata[-2]["revenue"]) / rdata[-2]["revenue"] * 100) if len(rdata) >= 2 and rdata[-2]["revenue"] > 0 else 0
-    return to_response({"monthly_revenue": list(reversed(rdata)), "total_revenue": tot, "average_monthly": tot / 12 if rdata else 0, "weekly_revenue": cm / 4, "quarterly_revenue": sum((x["revenue"] for x in rdata[-3:])), "yearly_revenue": tot, "growth_rate": round(gr, 2), "breakdown": {"property_sales": {"revenue": round(tot * 0.6, 2), "percentage": 60}, "consultations": {"revenue": round(tot * 0.25, 2), "percentage": 25}, "services": {"revenue": round(tot * 0.1, 2), "percentage": 10}, "other": {"revenue": round(tot * 0.05, 2), "percentage": 5}}, "comparisons": {"weekly": {"current": cm / 4, "previous": rdata[-2]["revenue"] / 4 if len(rdata) >= 2 else 0}, "monthly": {"current": cm, "previous": rdata[-2]["revenue"] if len(rdata) >= 2 else 0}, "quarterly": {"current": sum((x["revenue"] for x in rdata[-3:])), "previous": sum((x["revenue"] for x in rdata[-6:-3])) if len(rdata) >= 6 else 0}, "yearly": {"current": tot, "previous": 0}}})
+    payload = {"monthly_revenue": list(reversed(rdata)), "total_revenue": tot, "average_monthly": tot / 12 if rdata else 0, "weekly_revenue": cm / 4, "quarterly_revenue": sum((x["revenue"] for x in rdata[-3:])), "yearly_revenue": tot, "growth_rate": round(gr, 2), "breakdown": {"property_sales": {"revenue": round(tot * 0.6, 2), "percentage": 60}, "consultations": {"revenue": round(tot * 0.25, 2), "percentage": 25}, "services": {"revenue": round(tot * 0.1, 2), "percentage": 10}, "other": {"revenue": round(tot * 0.05, 2), "percentage": 5}}, "comparisons": {"weekly": {"current": cm / 4, "previous": rdata[-2]["revenue"] / 4 if len(rdata) >= 2 else 0}, "monthly": {"current": cm, "previous": rdata[-2]["revenue"] if len(rdata) >= 2 else 0}, "quarterly": {"current": sum((x["revenue"] for x in rdata[-3:])), "previous": sum((x["revenue"] for x in rdata[-6:-3])) if len(rdata) >= 6 else 0}, "yearly": {"current": tot, "previous": 0}}}
+    cache_set_json("admin:revenue", payload, 60)
+    return jsonify(payload)
 @app.route("/api/admin/dashboard/property-distribution", methods=["GET"])
 def get_admin_dashboard_property_distribution():
-    require_admin(); dd = {"RESIDENTIAL": 0, "COMMERCIAL": 0, "OFFICE": 0}
+    require_admin()
+    if (cached := cache_get_json("admin:prop_dist")) is not None:
+        return jsonify(cached)
+    dd = {"RESIDENTIAL": 0, "COMMERCIAL": 0, "OFFICE": 0}
     for pt, cnt in g.db.query(Property.property_type, func.count(Property.id)).group_by(Property.property_type): dd[(pt.value if hasattr(pt, "value") else str(pt)).upper()] = cnt
-    return to_response([{"type": {"RESIDENTIAL": "Residential", "COMMERCIAL": "Commercial", "OFFICE": "Office"}.get(k, k), "count": cnt} for k, cnt in dd.items() if k in {"RESIDENTIAL", "COMMERCIAL", "OFFICE"}])
+    payload = [{"type": {"RESIDENTIAL": "Residential", "COMMERCIAL": "Commercial", "OFFICE": "Office"}.get(k, k), "count": cnt} for k, cnt in dd.items() if k in {"RESIDENTIAL", "COMMERCIAL", "OFFICE"}]
+    cache_set_json("admin:prop_dist", payload, 60)
+    return jsonify(payload)
 @app.route("/api/admin/dashboard/maintenance-analytics", methods=["GET"])
 def get_admin_dashboard_maintenance_analytics():
-    require_admin(); m, lbls = {"electrician": 0, "plumber": 0, "maid": 0, "hvac": 0, "carpenter": 0, "painter": 0, "other": 0}, {"electrician": "Electrical", "plumber": "Plumbing", "maid": "Cleaning", "hvac": "HVAC", "carpenter": "Carpentry", "painter": "Painting", "other": "Other"}
+    require_admin()
+    if (cached := cache_get_json("admin:maint")) is not None:
+        return jsonify(cached)
+    m, lbls = {"electrician": 0, "plumber": 0, "maid": 0, "hvac": 0, "carpenter": 0, "painter": 0, "other": 0}, {"electrician": "Electrical", "plumber": "Plumbing", "maid": "Cleaning", "hvac": "HVAC", "carpenter": "Carpentry", "painter": "Painting", "other": "Other"}
     for st, cnt in g.db.query(ServiceRequest.service_type, func.count(ServiceRequest.id)).group_by(ServiceRequest.service_type):
         s = (st or "").lower(); k = "electrician" if "electr" in s else ("plumber" if any(x in s for x in ("plumb", "water", "pipe")) else ("maid" if any(x in s for x in ("maid", "clean", "housekeep")) else ("hvac" if any(x in s for x in ("hvac", "air", "cool", "heat")) else ("carpenter" if "carpent" in s or "wood" in s else ("painter" if "paint" in s else "other")))))
         m[k] += cnt
-    return to_response(sorted([{"type": k, "label": lbls[k], "count": v} for k, v in m.items()], key=lambda x: x["count"], reverse=True))
+    payload = sorted([{"type": k, "label": lbls[k], "count": v} for k, v in m.items()], key=lambda x: x["count"], reverse=True)
+    cache_set_json("admin:maint", payload, 60)
+    return jsonify(payload)
 @app.route("/api/admin/dashboard/payment-analytics", methods=["GET"])
 def get_admin_dashboard_payment_analytics():
     db = g.db; require_admin()
@@ -470,24 +682,88 @@ def get_lead_analytics():
     mleads = [{"month": (st := datetime.now().replace(day=1) - timedelta(days=30 * i)).strftime("%b"), "count": db.query(Lead).filter(Lead.created_at >= st, Lead.created_at < st + timedelta(days=30)).count()} for i in range(6)]
     return to_response({"total_leads": tot, "active_leads": db.query(Lead).filter(Lead.status.in_(["new", "contacted", "qualified"])).count(), "converted_leads": db.query(Lead).filter(Lead.status == "closed_won").count(), "conversion_rate": round(db.query(Lead).filter(Lead.status == "closed_won").count() / tot * 100, 1) if tot else 0, "monthly_leads": list(reversed(mleads))})
 
-@app.route("/api/market-trends", methods=["GET"])
+@app.route("/api/market-trends", methods=["GET"], strict_slashes=False)
 def get_market_trends():
+    db: Session = g.db
     now = datetime.now()
     is_manual_refresh = request.args.get("refresh") in ("1", "true", "yes")
-    seed = int(now.timestamp() * 1000) if is_manual_refresh else ((now.year * 100000) + (now.month * 1000) + (now.day * 24) + now.hour)
-    rng = random.Random(seed)
-    hubs = [("🇦🇪", "Dubai, UAE", "Palm Jumeirah, Downtown, Dubai Hills", "$", 1120, (-20, 30), 18.4, (-0.6, 0.8), 8.6, (-0.3, 0.3), 24, (-3, 3), ["Very Bullish", "Aggressive Capital Inflow"], None), ("🇮🇳", "Bangalore, India", "Indiranagar, Whitefield, North Airport Corridor", "$", 295, (-6, 10), 14.2, (-0.5, 0.7), 7.8, (-0.2, 0.3), 18, (-2, 2), ["Bullish", "High Expansion", "Tech Wealth Inflow"], 24500),
-            ("🇬🇧", "London, UK", "Mayfair, Kensington, Belgravia", "£", 2450, (-35, 45), 6.8, (-0.4, 0.5), 5.4, (-0.2, 0.2), 42, (-3, 4), ["Stable Safe-Haven", "Institutional Anchor"], None), ("🇺🇸", "Miami, USA", "Brickell, Coconut Grove, Star Island", "$", 1450, (-25, 35), 12.1, (-0.5, 0.6), 6.9, (-0.2, 0.3), 31, (-2, 3), ["Bullish", "Wealth Migration"], None),
-            ("🇸🇬", "Singapore", "District 9, Marina Bay, Sentosa Cove", "S$", 3200, (-40, 50), 7.5, (-0.3, 0.4), 4.8, (-0.2, 0.2), 38, (-3, 3), ["Capital Preservation", "Private Banking Hub"], None), ("🇫🇷", "Paris, France", "Golden Triangle, 8th Arrondissement, Le Marais", "€", 1820, (-25, 35), 8.3, (-0.4, 0.5), 5.1, (-0.2, 0.2), 35, (-2, 3), ["Trophy Acquisition", "Resilient Luxury"], None)]
+    cache_key = f"market_trends:{now.strftime('%Y-%m-%d-%H')}"
+    if not is_manual_refresh and (cached := cache_get_json(cache_key)) is not None:
+        return jsonify(cached)
+    all_props = db.query(Property).all() if db else []
+
+    hub_defs = [
+        ("🇦🇪", "Dubai, UAE", "Palm Jumeirah, Downtown, Emirates Hills", "AED ", {"ae", "uae", "dubai"}, {"dubai", "palm", "emirates", "saadiyat", "barari", "marina"}, 18.4, 8.6, 1821, "Aggressive Capital Inflow", False),
+        ("🇮🇳", "India Prime Corridors", "Mumbai, Bengaluru, Goa, Delhi NCR", "₹", {"in", "india", "karnataka", "maharashtra", "delhi", "goa"}, {"mumbai", "worli", "bandra", "bengaluru", "bangalore", "whitefield", "goa", "gurgaon", "delhi"}, 14.2, 7.8, 26829, "High Expansion", True),
+        ("🇬🇧", "London, UK", "Mayfair, Kensington, Cotswolds", "£", {"uk", "gb"}, {"london", "mayfair", "kensington", "chelsea", "cotswolds"}, 6.8, 5.4, 2450, "Stable Safe-Haven", False),
+        ("🇺🇸", "USA Prime Corridors", "Beverly Hills, Manhattan, Miami, Aspen", "$", {"us", "usa", "ca", "fl", "ny", "new york", "colorado", "texas"}, {"miami", "beverly", "manhattan", "tribeca", "aspen", "los angeles", "california", "new york"}, 12.1, 6.9, 1790, "Wealth Migration", False),
+        ("🇸🇬", "Singapore", "District 9, Nassim, Sentosa Cove", "S$", {"sg", "singapore"}, {"singapore", "nassim", "sentosa", "orchard", "marina bay"}, 7.5, 4.8, 2376, "Capital Preservation", False),
+        ("🇫🇷", "Paris & Riviera, France", "Paris, Saint-Tropez, French Riviera", "€", {"fr", "france"}, {"paris", "riviera", "saint-tropez", "french"}, 8.3, 5.1, 2421, "Resilient Luxury", False),
+    ]
+
     gh = []
-    for flag, city, corr, curr, bsq, sqv, byoy, yv, byld, yval, bdays, dv, sents, inr_b in hubs:
-        pd = rng.randint(*sqv); pv, yoy, yld, days = bsq + pd, round(byoy + rng.uniform(*yv), 1), round(byld + rng.uniform(*yval), 1), max(10, bdays + rng.randint(*dv))
-        gh.append({"flag": flag, "city": f"{flag} {city}", "corridors": corr, "avg_price_sqft": f"${pv:,} (₹{int(inr_b + pd * 83):,}/sqft)" if inr_b else f"{curr}{pv:,}", "yoy_appreciation": f"{'+' if yoy >= 0 else ''}{yoy}%", "yoy_positive": yoy >= 0, "rental_yield": f"{yld:.1f}%", "liquidity_velocity": f"{'High' if days < 32 else ('Moderate' if days < 45 else 'Stable')} ({days} days)", "sentiment": rng.choice(sents)})
+    db_matched_total = 0
+    for flag, hub_name, default_corr, curr, state_keys, city_keys, ref_yoy, ref_yield, ref_ppsf, default_sent, is_inr in hub_defs:
+        matched = []
+        for p in all_props:
+            st = (p.state or "").strip().lower()
+            ct = (p.city or "").strip().lower()
+            if st in state_keys or any(k in ct for k in city_keys):
+                matched.append(p)
+
+        sale_valid = [
+            p for p in matched
+            if (p.listing_type or "").strip().lower() != "rent"
+            and p.price and p.price > 0 and p.area_sqft and p.area_sqft > 0
+        ]
+        avail_cnt = sum(1 for p in matched if p.is_available)
+        tot_cnt = len(matched)
+
+        if sale_valid:
+            db_matched_total += tot_cnt
+            avg_ppsf = sum(float(p.price) / float(p.area_sqft) for p in sale_valid) / len(sale_valid)
+            cities = []
+            for p in matched:
+                c = (p.city or "").strip()
+                if c and c not in cities:
+                    cities.append(c)
+                if len(cities) >= 3:
+                    break
+            corridors = ", ".join(cities) if cities else default_corr
+            if is_inr:
+                usd_eq = int(round(avg_ppsf * 0.012))
+                avg_str = f"${usd_eq:,} (₹{int(round(avg_ppsf)):,}/sqft)"
+            else:
+                avg_str = f"{curr}{int(round(avg_ppsf)):,}/sqft"
+            avail_pct = int(round((avail_cnt / tot_cnt) * 100)) if tot_cnt else 0
+            velocity = f"{avail_cnt}/{tot_cnt} Listed ({avail_pct}% avail.)"
+            sentiment = "Very Bullish" if avail_pct >= 80 and tot_cnt >= 5 else default_sent
+        else:
+            corridors = default_corr
+            avg_str = f"${int(round(ref_ppsf * 0.012)):,} (₹{ref_ppsf:,}/sqft)" if is_inr else f"{curr}{ref_ppsf:,}/sqft"
+            velocity = f"{avail_cnt} DB / Ref Benchmark" if tot_cnt else "Reference Benchmark"
+            sentiment = default_sent
+
+        gh.append({
+            "flag": flag,
+            "city": f"{flag} {hub_name}",
+            "corridors": corridors,
+            "avg_price_sqft": avg_str,
+            "yoy_appreciation": f"+{ref_yoy:.1f}%",
+            "yoy_positive": ref_yoy >= 0,
+            "rental_yield": f"{ref_yield:.1f}%",
+            "liquidity_velocity": velocity,
+            "sentiment": sentiment,
+            "db_listings": tot_cnt,
+        })
+
     nxt = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-    return to_response({
-        "as_of": f"Simulated Hourly Benchmark • {now.strftime('%b %Y')}",
-        "is_sample_data": True,
-        "data_source": "Simulated Benchmark Model (Sample Data)",
+    has_db_data = db_matched_total > 0
+    payload = {
+        "as_of": f"{'Portfolio DB' if has_db_data else 'Reference Benchmark'} • {now.strftime('%b %Y')}",
+        "is_sample_data": not has_db_data,
+        "data_source": f"Live Portfolio Database ({len(all_props)} listings)" if has_db_data else "Reference Benchmark (0 DB listings)",
+        "total_db_properties": len(all_props),
         "hourly_update_interval": 3600,
         "last_updated": now.strftime("%I:%M:%S %p") if is_manual_refresh else now.strftime("%I:%M %p"),
         "last_updated_date": now.strftime("%d %b %Y"),
@@ -496,11 +772,14 @@ def get_market_trends():
         "hour_cycle": now.strftime("%Y-%m-%d %H:00"),
         "global_hubs": gh,
         "quarterly_reports": [{"title": "2026 Global Ultra-Prime Wealth & Real Estate Report", "tag": "Macro Wealth Index", "read_time": "12 min read", "date": "October 2026", "summary": "Analyzing capital flight patterns and residential tech corridors.", "download_url": "#"}, {"title": "Cross-Border NRI & Foreign Acquisition Dossier", "tag": "FEMA & Tax Compliance", "read_time": "15 min read", "date": "September 2026", "summary": "Remote Embassy POA registration and Form 15CA/CB fast-track.", "download_url": "#"}, {"title": "Golden Visa & Sovereign Residency Benchmark", "tag": "Global Mobility", "read_time": "9 min read", "date": "August 2026", "summary": "Comparative breakdown of real estate acquisition thresholds.", "download_url": "#"}]
-    })
+    }
+    cache_set_json(cache_key, payload, max(60, int((nxt - now).total_seconds())))
+    return jsonify(payload)
 
 class ChatbotRequest(BaseModel): message: str = ""
 @app.route("/api/ai-concierge-chat", methods=["POST"])
 def ai_concierge_chat():
+    _enforce_rate_limit("chat", 30, 60)
     db: Session = g.db
     msg = ((request.get_json(silent=True) or {}).get("message") or "").strip().lower()
     def ans(txt, acts): return to_response({"status": "success", "reply": txt, "quick_actions": acts, "timestamp": datetime.utcnow().isoformat()})

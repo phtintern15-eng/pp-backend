@@ -28,3 +28,6 @@ Jinja2>=3.1.2,<3.2.0
 # Background Tasks & System Monitoring
 psutil>=5.9.0,<6.0.0
 APScheduler>=3.9.0,<3.11.0
+
+# Redis Caching, Presence, Token Revocation & Rate Limiting
+redis>=4.5.0,<6.0.0

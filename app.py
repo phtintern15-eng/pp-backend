@@ -322,8 +322,16 @@ def modify_user_by_admin(user_id):
     if not target: raise HTTPException(404, "User not found")
     if get_user_type_str(target) == "admin" or target.is_admin: raise HTTPException(403, "Cannot edit or delete admin users")
     if request.method == "DELETE":
-        for p in db.query(Property).filter(Property.owner_id == user_id): db.query(PropertyImage).filter(PropertyImage.property_id == p.id).delete(); db.delete(p)
-        for M in (Consultation, ServiceRequest, ConsultantProfile): db.query(M).filter(M.user_id == user_id).delete()
+        for p in db.query(Property).filter(Property.owner_id == user_id):
+            db.query(PropertyImage).filter(PropertyImage.property_id == p.id).delete()
+            db.query(ServiceRequest).filter(ServiceRequest.property_id == p.id).update({"property_id": None})
+            db.delete(p)
+        for M in (Consultation, ServiceRequest, ConsultantProfile, UserSession):
+            db.query(M).filter(M.user_id == user_id).delete()
+        for M in (Client, Lead, Service):
+            db.query(M).filter(M.consultant_id == user_id).delete()
+        db.query(ConsultationRequest).filter(or_(ConsultationRequest.owner_id == user_id, ConsultationRequest.consultant_id == user_id)).delete()
+        active_sessions.pop(user_id, None); remove_user_online(user_id)
         db.delete(target); db.commit()
         _invalidate_property_caches(); _invalidate_consultant_caches(); _invalidate_admin_caches()
         return to_response({"message": "User deleted successfully"})

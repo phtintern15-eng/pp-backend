@@ -92,6 +92,15 @@ class Config:
     REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
     REDIS_KEY_PREFIX = os.getenv("REDIS_KEY_PREFIX", "pp:")
 
+    # Optional Hosting Monitoring Configuration (cPanel UAPI & Apache Domlogs)
+    CPANEL_HOST = os.getenv("CPANEL_HOST", "").strip()
+    CPANEL_PORT = int(os.getenv("CPANEL_PORT", "2083"))
+    CPANEL_USER = os.getenv("CPANEL_USER", "").strip()
+    CPANEL_API_TOKEN = os.getenv("CPANEL_API_TOKEN", "").strip()
+    CPANEL_VERIFY_SSL = os.getenv("CPANEL_VERIFY_SSL", "true").lower() in ("true", "1", "yes")
+    APACHE_LOG_PATHS = os.getenv("APACHE_LOG_PATHS", "").strip()
+    APP_MONITORING_FLUSH_SECONDS = int(os.getenv("APP_MONITORING_FLUSH_SECONDS", "15"))
+
     # Directories
     PROJECT_ROOT = PROJECT_ROOT
     BACKEND_DIR = BACKEND_DIR

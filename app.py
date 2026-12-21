@@ -8,12 +8,11 @@ from jose import JWTError, jwt
 from sqlalchemy import desc, func, or_
 from sqlalchemy.orm import Session
 from werkzeug.exceptions import HTTPException as WerkzeugHTTPException
-try: import psutil
-except ImportError: psutil = None
 for p in (os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.dirname(os.path.abspath(__file__)))): (sys.path.insert(0, p) if p not in sys.path else None)
 from config import config
 from database import Base, SessionLocal, engine
-from models import Client, ConsultantProfile, Consultation, ConsultationRequest, Lead, Property, PropertyImage, Service, ServiceRequest, User, UserSession, VisitorInfo
+from models import AppBandwidthUsage, Client, ConsultantProfile, Consultation, ConsultationRequest, Lead, Property, PropertyImage, Service, ServiceRequest, User, UserSession, VisitorInfo
+from monitoring import calculate_request_bytes, calculate_response_bytes, collect_all_metrics, record_http_bandwidth
 from redis_cache import (
     cache_delete,
     cache_delete_prefix,
@@ -44,14 +43,21 @@ app.config.update(SECRET_KEY=config.SECRET_KEY, DEBUG=config.DEBUG, SESSION_COOK
 try: Base.metadata.create_all(bind=engine)
 except Exception as e: print(f"DB init note: {e}")
 @app.before_request
-def setup_db_session(): g.db = None if request.path.startswith(("/css/", "/js/", "/images/", "/uploads/", "/static/")) or request.path == "/favicon.ico" else SessionLocal()
+def setup_db_session():
+    g._req_bytes_in = calculate_request_bytes(request)
+    g.db = None if request.path.startswith(("/css/", "/js/", "/images/", "/uploads/", "/static/")) or request.path == "/favicon.ico" else SessionLocal()
 @app.teardown_request
 def teardown_db_session(exc=None):
     try: (g.db.rollback() if exc else None); (g.db.close() if getattr(g, "db", None) else None)
     except Exception: pass
 @app.after_request
 def add_no_cache_headers(resp):
-    resp.headers.update({"Cache-Control": "no-cache, no-store, must-revalidate, max-age=0", "Pragma": "no-cache", "Expires": "0"}); return resp
+    resp.headers.update({"Cache-Control": "no-cache, no-store, must-revalidate, max-age=0", "Pragma": "no-cache", "Expires": "0"})
+    try:
+        record_http_bandwidth(calculate_response_bytes(resp), getattr(g, "_req_bytes_in", 0))
+    except Exception:
+        pass
+    return resp
 def _rb():
     try: (g.db.rollback() if getattr(g, "db", None) else None)
     except Exception: pass
@@ -292,11 +298,24 @@ def current_user_route():
     d = UserUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True)
     for k, v in d.items(): setattr(u, k, v)
     db.commit(); db.refresh(u); return to_response(u)
+def _normalize_property_type(raw_val: Any) -> str:
+    val = _enum_str(raw_val, "RESIDENTIAL").strip().upper()
+    if val in {"RESIDENTIAL", "VILLA", "APARTMENT", "PENTHOUSE", "ESTATE", "CONDO", "TOWNHOUSE", "MANSION", "HOME", "HOUSE"}:
+        return "RESIDENTIAL"
+    if val in {"COMMERCIAL", "RETAIL", "SHOP", "MALL", "WAREHOUSE", "INDUSTRIAL"}:
+        return "COMMERCIAL"
+    if val in {"OFFICE", "WORKSPACE", "ATELIER", "COWORKING"}:
+        return "OFFICE"
+    raise HTTPException(400, "Invalid property_type. Allowed values: RESIDENTIAL, COMMERCIAL, OFFICE.")
+
+
 @app.route("/api/users", methods=["GET"], strict_slashes=False)
 def get_all_users():
-    db, now, res = g.db, datetime.utcnow(), []; get_current_user_from_request(db)
+    db, now, res = g.db, datetime.utcnow(), []; curr = get_current_user_from_request(db)
+    include_admins = str(request.args.get("include_admins", "")).lower() in ("1", "true", "yes") and is_admin_or_staff(curr)
     redis_online = get_online_user_ids()
-    for u in db.query(User).filter(User.user_type != "admin", User.is_admin == False).offset(request.args.get("skip", 0, type=int)).limit(request.args.get("limit", 100, type=int)).all():
+    q = db.query(User) if include_admins else db.query(User).filter(User.user_type != "admin", User.is_admin == False)
+    for u in q.offset(request.args.get("skip", 0, type=int)).limit(request.args.get("limit", 100, type=int)).all():
         if redis_online is not None:
             is_on = u.id in redis_online
         else:
@@ -384,24 +403,66 @@ def get_owner_contact_info():
 def properties_root():
     db = g.db
     if request.method == "POST":
-        u, raw_pd = get_current_user_from_request(db), PropertyCreate(**(request.get_json(silent=True) or {})).dict()
+        u = get_current_user_from_request(db)
+        body = request.get_json(silent=True) or {}
+        raw_pd = PropertyCreate(**body).dict()
         imgs = raw_pd.pop("image_urls", []) or []
         req_owner = raw_pd.pop("owner_id", None)
-        owner_id = int(req_owner) if (req_owner is not None and is_admin_or_staff(u)) else u.id
+        owner_id = u.id
+        if req_owner not in (None, "") and is_admin_or_staff(u):
+            try:
+                cand_id = int(req_owner)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Invalid owner_id")
+            if not db.query(User).filter(User.id == cand_id).first():
+                raise HTTPException(404, "Selected owner user not found")
+            owner_id = cand_id
+
         allowed_cols = {c.name for c in Property.__table__.columns} - {"id", "owner_id", "created_at", "updated_at"}
         pd = {k: v for k, v in raw_pd.items() if k in allowed_cols and v is not None}
-        pd.setdefault("zip_code", "00000")
-        if not str(pd.get("zip_code") or "").strip():
-            pd["zip_code"] = "00000"
-        if isinstance(pd.get("property_type"), str):
-            pt_up = pd["property_type"].strip().upper()
-            if pt_up in {"RESIDENTIAL", "COMMERCIAL", "OFFICE"}:
-                pd["property_type"] = pt_up
+
+        title = str(pd.get("title") or "").strip()
+        city = str(pd.get("city") or "").strip()
+        state = str(pd.get("state") or "").strip()
+        if not title or not city or not state:
+            raise HTTPException(400, "Title, city, and state are required")
+        pd["title"], pd["city"], pd["state"] = title, city, state
+
+        address = str(pd.get("address") or "").strip() or f"{city}, {state}"
+        pd["address"] = address
+        zip_code = str(pd.get("zip_code") or "").strip() or "00000"
+        pd["zip_code"] = zip_code
+
+        try:
+            price = float(pd.get("price"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Valid numeric price is required")
+        if price < 0:
+            raise HTTPException(400, "Price cannot be negative")
+        pd["price"] = price
+
+        for int_col in ("bedrooms", "bathrooms"):
+            if int_col in pd and pd[int_col] != "":
+                try:
+                    pd[int_col] = max(0, int(round(float(pd[int_col]))))
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"Invalid numeric value for {int_col}")
+        if "area_sqft" in pd and pd["area_sqft"] != "":
+            try:
+                pd["area_sqft"] = max(0.0, float(pd["area_sqft"]))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Invalid numeric value for area_sqft")
+
+        pd["property_type"] = _normalize_property_type(pd.get("property_type"))
+        if "listing_type" in pd:
+            lt = str(pd["listing_type"] or "sale").strip().lower()
+            pd["listing_type"] = lt if lt in ("sale", "rent") else "sale"
+
         prop = Property(**pd, owner_id=owner_id); db.add(prop); db.commit(); db.refresh(prop)
-        for idx, iu in enumerate(imgs): (db.add(PropertyImage(property_id=prop.id, image_url=iu.strip(), is_primary=idx == 0)) if iu and iu.strip() else None)
+        for idx, iu in enumerate(imgs): (db.add(PropertyImage(property_id=prop.id, image_url=iu.strip(), is_primary=idx == 0)) if iu and str(iu).strip() else None)
         if imgs: db.commit(); db.refresh(prop)
         _invalidate_property_caches(prop.id)
-        return to_response(prop)
+        return to_response(prop), 201
     q_key = hashlib.md5(json.dumps(sorted(request.args.items())).encode("utf-8")).hexdigest()
     cache_key = f"props:list:{q_key}"
     if (cached := cache_get_json(cache_key)) is not None:
@@ -445,6 +506,8 @@ def property_detail(property_id):
         _invalidate_property_caches(property_id)
         return to_response({"message": "Property deleted successfully"})
     d = PropertyUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True); imgs = d.pop("image_urls", None)
+    if "property_type" in d and d["property_type"] is not None:
+        d["property_type"] = _normalize_property_type(d["property_type"])
     for k, v in d.items(): setattr(prop, k, v)
     if imgs is not None:
         db.query(PropertyImage).filter(PropertyImage.property_id == prop.id).delete()
@@ -617,14 +680,8 @@ def get_admin_dashboard_stats():
     return jsonify(payload)
 @app.route("/api/admin/dashboard/system-metrics", methods=["GET"])
 def get_system_metrics():
-    require_admin(); cpu_p, mem_mb, mem_p, nth, nco, bw_s, bw_r = 0, 0, 0, 1, 0, 0, 0
-    if psutil:
-        try:
-            p = psutil.Process(os.getpid()); cpu_p, mem, conn, io = p.cpu_percent(0.05) / (psutil.cpu_count() or 1), p.memory_info(), p.connections(), p.io_counters()
-            mem_mb, mem_p, nth, nco = mem.rss / 1048576, (mem.rss / psutil.virtual_memory().total) * 100, p.num_threads(), (len(conn) if conn else 0)
-            if io: bw_s, bw_r = io.write_bytes / 1048576, io.read_bytes / 1048576
-        except Exception as e: print(f"psutil err: {e}")
-    return to_response({"cpu": {"usage_percent": round(cpu_p, 2), "cores": psutil.cpu_count() if psutil else 4}, "memory": {"used_mb": round(mem_mb, 2), "used_gb": round(mem_mb / 1024, 2), "percent": round(mem_p, 2), "total_gb": round(psutil.virtual_memory().total / (1024**3), 2) if psutil else 16.0}, "process": {"threads": nth, "connections": nco, "bandwidth_sent_mb": round(bw_s, 2), "bandwidth_recv_mb": round(bw_r, 2)}})
+    require_admin()
+    return jsonify(collect_all_metrics(online_users_fallback=len(active_sessions)))
 @app.route("/api/admin/dashboard/users", methods=["GET"])
 def get_admin_dashboard_users(): require_admin(); return to_response(g.db.query(User).order_by(desc(User.created_at)).limit(5).all())
 @app.route("/api/admin/dashboard/consultants", methods=["GET"])

@@ -94,6 +94,7 @@ class PropertyBase(BaseModel):
     foreign_buyer_eligible: Optional[bool] = True
 
 class PropertyCreate(PropertyBase):
+    owner_id: Optional[int] = None
     is_available: Optional[bool] = True
     image_urls: Optional[List[str]] = []
 

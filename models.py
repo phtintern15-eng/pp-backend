@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, Boolean, Text, ForeignKey, Float, Enum
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Enum, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 import enum
@@ -257,4 +257,22 @@ class UserSession(Base):
     
     # Relationships
     user = relationship("User")
+
+
+class AppBandwidthUsage(Base):
+    """Persistent daily and monthly HTTP bandwidth totals per scope."""
+
+    __tablename__ = "app_bandwidth_usage"
+    __table_args__ = (
+        UniqueConstraint("period_type", "period_key", "scope", name="uq_bw_period_scope"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    period_type = Column(String(20), nullable=False, index=True)
+    period_key = Column(String(20), nullable=False, index=True)
+    scope = Column(String(32), nullable=False, default="flask_http")
+    bytes_sent = Column(BigInteger, nullable=False, default=0)
+    bytes_received = Column(BigInteger, nullable=False, default=0)
+    request_count = Column(BigInteger, nullable=False, default=0)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

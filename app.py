@@ -661,7 +661,18 @@ def properties_root():
 @app.route("/api/properties/my-properties", methods=["GET"])
 def get_my_properties():
     u = get_current_user_from_request(g.db)
-    return jsonify(cache_get_or_set(f"user:{u.id}:my_props", 120, lambda: serialize_model(g.db.query(Property).filter(Property.owner_id == u.id).all())))
+    return jsonify(
+        cache_get_or_set(
+            f"user:{u.id}:my_props",
+            120,
+            lambda: serialize_model(
+                g.db.query(Property)
+                .options(selectinload(Property.images), selectinload(Property.owner))
+                .filter(Property.owner_id == u.id)
+                .all()
+            ),
+        )
+    )
 @app.route("/api/properties/<int:property_id>", methods=["GET", "PUT", "DELETE"])
 def property_detail(property_id):
     if request.method == "GET":
@@ -708,15 +719,17 @@ def upload_property_media():
     u = get_current_user_from_request(g.db)
     _enforce_rate_limit("upload_media", 30, 60, str(u.id))
     f = request.files.get("file")
-    if not f: raise HTTPException(400, "No file uploaded")
+    if not f or not f.filename: raise HTTPException(400, "No file uploaded")
     ext = os.path.splitext(f.filename)[1].lower()
-    if ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm", ".mov", ".m4v"}: raise HTTPException(400, "Unsupported file format")
+    if ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".jfif", ".avif", ".bmp", ".mp4", ".webm", ".mov", ".m4v"}: raise HTTPException(400, "Unsupported file format")
+    data = f.read()
+    if not data: raise HTTPException(400, "Uploaded file is empty")
     os.makedirs(UPLOADS_DIR, exist_ok=True)
     safe_base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(f.filename or "media")).strip("._") or "media"
     if not safe_base.lower().endswith(ext):
         safe_base = f"{safe_base}{ext}"
     name = f"{int(time.time())}_{u.id}_{uuid.uuid4().hex[:8]}_{safe_base}"
-    with open(os.path.join(UPLOADS_DIR, name), "wb") as dst: dst.write(f.read())
+    with open(os.path.join(UPLOADS_DIR, name), "wb") as dst: dst.write(data)
     return to_response({"url": f"/uploads/{name}", "filename": f.filename, "is_video": ext in {".mp4", ".webm", ".mov", ".m4v"}})
 @app.route("/api/consultations", methods=["GET", "POST"], strict_slashes=False)
 def consultations_root():

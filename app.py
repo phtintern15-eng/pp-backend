@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 from flask import Flask, g, jsonify, make_response, request, send_from_directory, session
 from flask_cors import CORS
 from jose import JWTError, jwt
-from sqlalchemy import desc, func, or_
+from sqlalchemy import desc, func, inspect as sa_inspect, or_, text
 from sqlalchemy.orm import Session, selectinload
 from werkzeug.exceptions import HTTPException as WerkzeugHTTPException
 for p in (os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.dirname(os.path.abspath(__file__)))): (sys.path.insert(0, p) if p not in sys.path else None)
@@ -45,7 +45,35 @@ CORS(app, supports_credentials=True)
 app.config.update(SECRET_KEY=config.SECRET_KEY, DEBUG=config.DEBUG, SESSION_COOKIE_NAME=config.SESSION_COOKIE_NAME, SESSION_COOKIE_SECURE=config.SESSION_COOKIE_SECURE,
                    SESSION_COOKIE_HTTPONLY=config.SESSION_COOKIE_HTTPONLY, SESSION_COOKIE_SAMESITE=config.SESSION_COOKIE_SAMESITE, PERMANENT_SESSION_LIFETIME=config.PERMANENT_SESSION_LIFETIME)
 app.session_interface = RedisSessionInterface(app.session_interface)
-try: Base.metadata.create_all(bind=engine)
+def _ensure_property_office_columns(target_engine) -> None:
+    try:
+        insp = sa_inspect(target_engine)
+        if "properties" not in insp.get_table_names():
+            return
+        existing = {c["name"] for c in insp.get_columns("properties")}
+        is_sqlite = target_engine.dialect.name == "sqlite"
+        col_specs = {
+            "carpet_area": "FLOAT",
+            "possession_status": "VARCHAR(80)",
+            "floor_info": "VARCHAR(80)",
+            "transaction_type": "VARCHAR(60)",
+            "car_parking": "VARCHAR(100)",
+            "furnishing_status": "VARCHAR(60)",
+            "workstations": "INTEGER" if is_sqlite else "INT",
+            "cabins": "INTEGER" if is_sqlite else "INT",
+            "meeting_rooms": "INTEGER" if is_sqlite else "INT",
+            "office_amenities": "TEXT",
+        }
+        with target_engine.begin() as conn:
+            for col_name, col_type in col_specs.items():
+                if col_name not in existing:
+                    conn.execute(text(f"ALTER TABLE properties ADD COLUMN {col_name} {col_type} NULL"))
+    except Exception as e:
+        print(f"DB office-column migration note: {e}")
+
+try:
+    Base.metadata.create_all(bind=engine)
+    _ensure_property_office_columns(engine)
 except Exception as e: print(f"DB init note: {e}")
 @app.before_request
 def setup_db_session():
@@ -125,6 +153,92 @@ def _normalize_property_image_list(raw_urls: Any) -> List[str]:
     return cleaned
 
 
+def _parse_office_amenities(raw_val: Any) -> List[str]:
+    if not raw_val:
+        return []
+    if isinstance(raw_val, (list, tuple, set)):
+        items = raw_val
+    elif isinstance(raw_val, str):
+        s = raw_val.strip()
+        if not s:
+            return []
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                items = parsed if isinstance(parsed, list) else [s]
+            except Exception:
+                items = [part.strip() for part in s.split(",")]
+        else:
+            items = [part.strip() for part in re.split(r"[\r\n,]+", s)]
+    else:
+        return []
+    seen = set()
+    clean: List[str] = []
+    for item in items:
+        txt = str(item or "").strip()
+        if txt and txt.lower() not in seen:
+            seen.add(txt.lower())
+            clean.append(txt[:80])
+    return clean
+
+
+def _apply_normalized_property_specs(data: Dict[str, Any], target_type: str, is_partial: bool = False) -> None:
+    is_office = _normalize_property_type(target_type) == "OFFICE"
+    if is_office:
+        data["bedrooms"] = None
+    elif not is_partial and "bedrooms" in data and data["bedrooms"] is not None:
+        pass
+
+    for int_col in ("bedrooms", "bathrooms", "workstations", "cabins", "meeting_rooms"):
+        if int_col not in data:
+            continue
+        val = data[int_col]
+        if val is None or val == "":
+            data[int_col] = None
+        else:
+            try:
+                data[int_col] = max(0, int(round(float(val))))
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"Invalid numeric value for {int_col}")
+
+    for flt_col in ("area_sqft", "carpet_area"):
+        if flt_col not in data:
+            continue
+        val = data[flt_col]
+        if val is None or val == "":
+            data[flt_col] = None
+        else:
+            try:
+                data[flt_col] = max(0.0, float(val))
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"Invalid numeric value for {flt_col}")
+
+    if is_office and data.get("carpet_area") is None and data.get("area_sqft") is not None:
+        data["carpet_area"] = data["area_sqft"]
+    elif is_office and data.get("area_sqft") is None and data.get("carpet_area") is not None:
+        data["area_sqft"] = data["carpet_area"]
+
+    for str_col, max_len in (
+        ("possession_status", 80),
+        ("floor_info", 80),
+        ("transaction_type", 60),
+        ("car_parking", 100),
+        ("furnishing_status", 60),
+    ):
+        if str_col not in data:
+            continue
+        val = data[str_col]
+        if val is None:
+            data[str_col] = None
+        else:
+            cleaned = str(val).strip()[:max_len]
+            data[str_col] = cleaned or None
+
+    if "office_amenities" in data:
+        parsed_am = _parse_office_amenities(data["office_amenities"])
+        data["office_amenities"] = json.dumps(parsed_am) if parsed_am else None
+
+
 def serialize_model(obj: Any) -> Any:
     if obj is None or isinstance(obj, (int, float, str, bool)): return obj
     if isinstance(obj, datetime): return obj.isoformat()
@@ -138,6 +252,8 @@ def serialize_model(obj: Any) -> Any:
             for col in obj.__table__.columns
             if col.name != "hashed_password"
         }
+        if "office_amenities" in res:
+            res["office_amenities"] = _parse_office_amenities(res.get("office_amenities"))
         if isinstance(res.get("image_url"), str):
             res["image_url"] = _normalize_property_image_url(res["image_url"])
         if hasattr(obj, "images"):
@@ -606,21 +722,9 @@ def properties_root():
         zip_code = str(pd.get("zip_code") or "").strip() or "00000"
         pd["zip_code"] = zip_code
 
-        pd["price"] = parse_property_price(raw_pd.get("price"))
-
-        for int_col in ("bedrooms", "bathrooms"):
-            if int_col in pd and pd[int_col] != "":
-                try:
-                    pd[int_col] = max(0, int(round(float(pd[int_col]))))
-                except (TypeError, ValueError):
-                    raise HTTPException(400, f"Invalid numeric value for {int_col}")
-        if "area_sqft" in pd and pd["area_sqft"] != "":
-            try:
-                pd["area_sqft"] = max(0.0, float(pd["area_sqft"]))
-            except (TypeError, ValueError):
-                raise HTTPException(400, "Invalid numeric value for area_sqft")
-
         pd["property_type"] = _normalize_property_type(pd.get("property_type"))
+        pd["price"] = parse_property_price(raw_pd.get("price"))
+        _apply_normalized_property_specs(pd, pd["property_type"], is_partial=False)
         if "listing_type" in pd:
             lt = str(pd["listing_type"] or "sale").strip().lower()
             pd["listing_type"] = lt if lt in ("sale", "rent") else "sale"
@@ -701,10 +805,17 @@ def property_detail(property_id):
         _invalidate_property_caches(property_id, owner_id=prop_owner_id)
         return to_response({"message": "Property deleted successfully"})
     d = PropertyUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True); imgs = d.pop("image_urls", None)
+    allowed_cols = {c.name for c in Property.__table__.columns} - {"id", "owner_id", "created_at", "updated_at"}
+    d = {k: v for k, v in d.items() if k in allowed_cols}
     if "property_type" in d and d["property_type"] is not None:
         d["property_type"] = _normalize_property_type(d["property_type"])
+    effective_type = d.get("property_type") or _enum_str(prop.property_type, "RESIDENTIAL")
     if "price" in d:
         d["price"] = parse_property_price(d["price"])
+    if "listing_type" in d and d["listing_type"] is not None:
+        lt = str(d["listing_type"]).strip().lower()
+        d["listing_type"] = lt if lt in ("sale", "rent") else "sale"
+    _apply_normalized_property_specs(d, effective_type, is_partial=True)
     for k, v in d.items(): setattr(prop, k, v)
     if imgs is not None:
         norm_imgs = _normalize_property_image_list(imgs)

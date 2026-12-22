@@ -87,6 +87,16 @@ class PropertyBase(BaseModel):
     bedrooms: Optional[int] = None
     bathrooms: Optional[int] = None
     area_sqft: Optional[float] = None
+    carpet_area: Optional[float] = None
+    possession_status: Optional[str] = None
+    floor_info: Optional[str] = None
+    transaction_type: Optional[str] = None
+    car_parking: Optional[str] = None
+    furnishing_status: Optional[str] = None
+    workstations: Optional[int] = None
+    cabins: Optional[int] = None
+    meeting_rooms: Optional[int] = None
+    office_amenities: Optional[List[str]] = None
     price: float
     latitude: Optional[float] = None
     longitude: Optional[float] = None
@@ -110,6 +120,16 @@ class PropertyUpdate(BaseModel):
     bedrooms: Optional[int] = None
     bathrooms: Optional[int] = None
     area_sqft: Optional[float] = None
+    carpet_area: Optional[float] = None
+    possession_status: Optional[str] = None
+    floor_info: Optional[str] = None
+    transaction_type: Optional[str] = None
+    car_parking: Optional[str] = None
+    furnishing_status: Optional[str] = None
+    workstations: Optional[int] = None
+    cabins: Optional[int] = None
+    meeting_rooms: Optional[int] = None
+    office_amenities: Optional[List[str]] = None
     price: Optional[float] = None
     latitude: Optional[float] = None
     longitude: Optional[float] = None

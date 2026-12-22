@@ -52,16 +52,28 @@ def _ensure_property_office_columns(target_engine) -> None:
             return
         existing = {c["name"] for c in insp.get_columns("properties")}
         is_sqlite = target_engine.dialect.name == "sqlite"
+        int_t = "INTEGER" if is_sqlite else "INT"
         col_specs = {
+            "super_builtup_area": "FLOAT",
             "carpet_area": "FLOAT",
+            "area_basis": "VARCHAR(30)",
+            "price_per_sqft": "FLOAT",
+            "developer_name": "VARCHAR(150)",
+            "project_name": "VARCHAR(150)",
+            "floor_number": "VARCHAR(40)",
+            "total_floors": int_t,
             "possession_status": "VARCHAR(80)",
             "floor_info": "VARCHAR(80)",
+            "facing": "VARCHAR(40)",
+            "lifts_count": int_t,
             "transaction_type": "VARCHAR(60)",
+            "car_parking_count": int_t,
+            "car_parking_type": "VARCHAR(60)",
             "car_parking": "VARCHAR(100)",
             "furnishing_status": "VARCHAR(60)",
-            "workstations": "INTEGER" if is_sqlite else "INT",
-            "cabins": "INTEGER" if is_sqlite else "INT",
-            "meeting_rooms": "INTEGER" if is_sqlite else "INT",
+            "workstations": int_t,
+            "cabins": int_t,
+            "meeting_rooms": int_t,
             "office_amenities": "TEXT",
         }
         with target_engine.begin() as conn:
@@ -69,7 +81,7 @@ def _ensure_property_office_columns(target_engine) -> None:
                 if col_name not in existing:
                     conn.execute(text(f"ALTER TABLE properties ADD COLUMN {col_name} {col_type} NULL"))
     except Exception as e:
-        print(f"DB office-column migration note: {e}")
+        print(f"DB property-column migration note: {e}")
 
 try:
     Base.metadata.create_all(bind=engine)
@@ -182,14 +194,69 @@ def _parse_office_amenities(raw_val: Any) -> List[str]:
     return clean
 
 
-def _apply_normalized_property_specs(data: Dict[str, Any], target_type: str, is_partial: bool = False) -> None:
+def _format_floor_display(floor_number: Optional[str], total_floors: Optional[int], fallback_info: Optional[str] = None) -> Optional[str]:
+    fn = str(floor_number).strip() if floor_number is not None else ""
+    tf = total_floors if (total_floors is not None and total_floors > 0) else None
+    if fn and tf:
+        return f"{fn} (Out of {tf} Floors)"
+    if fn:
+        return fn
+    if tf:
+        return f"Out of {tf} Floors"
+    fb = str(fallback_info).strip() if fallback_info is not None else ""
+    return fb or None
+
+
+def _format_car_parking(count: Optional[int], ptype: Optional[str], fallback_parking: Optional[str] = None) -> Optional[str]:
+    pt = str(ptype).strip() if ptype is not None else ""
+    if count is not None and count >= 0:
+        if count == 0 and not pt:
+            return None
+        return f"{count} {pt}".strip() if pt else str(count)
+    if pt:
+        return pt
+    fb = str(fallback_parking).strip() if fallback_parking is not None else ""
+    return fb or None
+
+
+def _compute_price_per_sqft(price_val: Any, super_area: Any, carpet_area: Any, basis_hint: Any) -> tuple[Optional[str], Optional[float]]:
+    try:
+        p = float(price_val) if price_val is not None else 0.0
+    except (TypeError, ValueError):
+        p = 0.0
+    sb = None
+    ca = None
+    for src, target in ((super_area, "sb"), (carpet_area, "ca")):
+        if src not in (None, ""):
+            try:
+                v = float(src)
+                if v > 0:
+                    if target == "sb":
+                        sb = v
+                    else:
+                        ca = v
+            except (TypeError, ValueError):
+                pass
+    raw_basis = str(basis_hint or "").strip().lower()
+    if raw_basis in ("carpet", "carpet_area"):
+        basis = "carpet" if ca else ("super_builtup" if sb else None)
+    elif raw_basis in ("super_builtup", "super_built_up", "superbuiltup"):
+        basis = "super_builtup" if sb else ("carpet" if ca else None)
+    else:
+        basis = "super_builtup" if sb else ("carpet" if ca else None)
+
+    calc_area = sb if basis == "super_builtup" else (ca if basis == "carpet" else None)
+    if calc_area is None or calc_area <= 0 or p <= 0:
+        return basis, None
+    return basis, round(p / calc_area, 2)
+
+
+def _apply_normalized_property_specs(data: Dict[str, Any], target_type: str, is_partial: bool = False, existing_prop: Any = None) -> None:
     is_office = _normalize_property_type(target_type) == "OFFICE"
     if is_office:
         data["bedrooms"] = None
-    elif not is_partial and "bedrooms" in data and data["bedrooms"] is not None:
-        pass
 
-    for int_col in ("bedrooms", "bathrooms", "workstations", "cabins", "meeting_rooms"):
+    for int_col in ("bedrooms", "bathrooms", "workstations", "cabins", "meeting_rooms", "total_floors", "lifts_count", "car_parking_count"):
         if int_col not in data:
             continue
         val = data[int_col]
@@ -197,11 +264,14 @@ def _apply_normalized_property_specs(data: Dict[str, Any], target_type: str, is_
             data[int_col] = None
         else:
             try:
-                data[int_col] = max(0, int(round(float(val))))
+                num = int(round(float(val)))
             except (TypeError, ValueError):
                 raise HTTPException(400, f"Invalid numeric value for {int_col}")
+            if num < 0:
+                raise HTTPException(400, f"{int_col} cannot be negative")
+            data[int_col] = num
 
-    for flt_col in ("area_sqft", "carpet_area"):
+    for flt_col in ("area_sqft", "super_builtup_area", "carpet_area"):
         if flt_col not in data:
             continue
         val = data[flt_col]
@@ -209,21 +279,38 @@ def _apply_normalized_property_specs(data: Dict[str, Any], target_type: str, is_
             data[flt_col] = None
         else:
             try:
-                data[flt_col] = max(0.0, float(val))
+                fval = float(val)
             except (TypeError, ValueError):
                 raise HTTPException(400, f"Invalid numeric value for {flt_col}")
+            if fval < 0:
+                raise HTTPException(400, f"{flt_col} cannot be negative")
+            data[flt_col] = fval if fval > 0 else None
 
-    if is_office and data.get("carpet_area") is None and data.get("area_sqft") is not None:
+    # Keep area_sqft synced when super_builtup_area or carpet_area is provided without area_sqft,
+    # and preserve existing OFFICE fallback when only area_sqft was submitted.
+    sb_curr = data.get("super_builtup_area") if "super_builtup_area" in data else getattr(existing_prop, "super_builtup_area", None)
+    ca_curr = data.get("carpet_area") if "carpet_area" in data else getattr(existing_prop, "carpet_area", None)
+    if data.get("area_sqft") is None:
+        if data.get("super_builtup_area") is not None:
+            data["area_sqft"] = data["super_builtup_area"]
+        elif data.get("carpet_area") is not None:
+            data["area_sqft"] = data["carpet_area"]
+    elif is_office and ca_curr is None and sb_curr is None and data.get("area_sqft") is not None:
         data["carpet_area"] = data["area_sqft"]
-    elif is_office and data.get("area_sqft") is None and data.get("carpet_area") is not None:
-        data["area_sqft"] = data["carpet_area"]
+        ca_curr = data["carpet_area"]
 
     for str_col, max_len in (
+        ("developer_name", 150),
+        ("project_name", 150),
+        ("floor_number", 40),
         ("possession_status", 80),
         ("floor_info", 80),
+        ("facing", 40),
         ("transaction_type", 60),
+        ("car_parking_type", 60),
         ("car_parking", 100),
         ("furnishing_status", 60),
+        ("area_basis", 30),
     ):
         if str_col not in data:
             continue
@@ -234,9 +321,35 @@ def _apply_normalized_property_specs(data: Dict[str, Any], target_type: str, is_
             cleaned = str(val).strip()[:max_len]
             data[str_col] = cleaned or None
 
+    # Compute formatted floor_info when floor_number or total_floors was touched
+    if any(k in data for k in ("floor_number", "total_floors")):
+        eff_fn = data["floor_number"] if "floor_number" in data else getattr(existing_prop, "floor_number", None)
+        eff_tf = data["total_floors"] if "total_floors" in data else getattr(existing_prop, "total_floors", None)
+        explicit_fi = data.get("floor_info") if "floor_info" in data else None
+        formatted_fi = _format_floor_display(eff_fn, eff_tf, explicit_fi)
+        if formatted_fi is not None or not is_partial:
+            data["floor_info"] = formatted_fi
+
+    # Compute formatted car_parking when count or type was touched
+    if any(k in data for k in ("car_parking_count", "car_parking_type")):
+        eff_cnt = data["car_parking_count"] if "car_parking_count" in data else getattr(existing_prop, "car_parking_count", None)
+        eff_pt = data["car_parking_type"] if "car_parking_type" in data else getattr(existing_prop, "car_parking_type", None)
+        explicit_cp = data.get("car_parking") if "car_parking" in data else None
+        formatted_cp = _format_car_parking(eff_cnt, eff_pt, explicit_cp)
+        if formatted_cp is not None or not is_partial:
+            data["car_parking"] = formatted_cp
+
     if "office_amenities" in data:
         parsed_am = _parse_office_amenities(data["office_amenities"])
         data["office_amenities"] = json.dumps(parsed_am) if parsed_am else None
+
+    # Always recompute server-side price_per_sqft safely without zero division
+    eff_price = data["price"] if "price" in data else getattr(existing_prop, "price", None)
+    eff_basis = data["area_basis"] if "area_basis" in data else getattr(existing_prop, "area_basis", None)
+    norm_basis, pps = _compute_price_per_sqft(eff_price, sb_curr, ca_curr, eff_basis)
+    if norm_basis is not None or "area_basis" in data or "super_builtup_area" in data or "carpet_area" in data:
+        data["area_basis"] = norm_basis
+    data["price_per_sqft"] = pps
 
 
 def serialize_model(obj: Any) -> Any:
@@ -815,7 +928,7 @@ def property_detail(property_id):
     if "listing_type" in d and d["listing_type"] is not None:
         lt = str(d["listing_type"]).strip().lower()
         d["listing_type"] = lt if lt in ("sale", "rent") else "sale"
-    _apply_normalized_property_specs(d, effective_type, is_partial=True)
+    _apply_normalized_property_specs(d, effective_type, is_partial=True, existing_prop=prop)
     for k, v in d.items(): setattr(prop, k, v)
     if imgs is not None:
         norm_imgs = _normalize_property_image_list(imgs)

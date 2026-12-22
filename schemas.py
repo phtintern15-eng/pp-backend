@@ -79,8 +79,10 @@ class PropertyBase(BaseModel):
     title: str
     description: Optional[str] = None
     address: str
+    locality: Optional[str] = None
     city: str
     state: str
+    country: Optional[str] = None
     zip_code: str
     property_type: PropertyType
     listing_type: Optional[str] = "sale"  # "sale" or "rent"
@@ -123,8 +125,10 @@ class PropertyUpdate(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
     address: Optional[str] = None
+    locality: Optional[str] = None
     city: Optional[str] = None
     state: Optional[str] = None
+    country: Optional[str] = None
     zip_code: Optional[str] = None
     property_type: Optional[PropertyType] = None
     listing_type: Optional[str] = None

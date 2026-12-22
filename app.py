@@ -54,6 +54,8 @@ def _ensure_property_office_columns(target_engine) -> None:
         is_sqlite = target_engine.dialect.name == "sqlite"
         int_t = "INTEGER" if is_sqlite else "INT"
         col_specs = {
+            "locality": "VARCHAR(150)",
+            "country": "VARCHAR(80)",
             "super_builtup_area": "FLOAT",
             "carpet_area": "FLOAT",
             "area_basis": "VARCHAR(30)",
@@ -681,6 +683,39 @@ def parse_property_price(raw_price: Any) -> float:
     return rounded
 
 
+_COUNTRY_ALIAS_MAP = {
+    "in": "in", "india": "in", "ind": "in",
+    "ae": "ae", "uae": "ae", "united arab emirates": "ae",
+    "us": "us", "usa": "us", "united states": "us", "united states of america": "us",
+    "uk": "uk", "gb": "uk", "united kingdom": "uk", "great britain": "uk", "england": "uk",
+    "ca": "ca", "canada": "ca",
+    "au": "au", "australia": "au",
+    "sg": "sg", "singapore": "sg",
+    "fr": "fr", "france": "fr",
+    "de": "de", "germany": "de",
+    "ch": "ch", "switzerland": "ch",
+    "jp": "jp", "japan": "jp",
+}
+
+
+def _normalize_country_code(raw_country: Any) -> Optional[str]:
+    if raw_country is None:
+        return None
+    txt = str(raw_country).strip()
+    if not txt:
+        return None
+    key = txt.lower()
+    return _COUNTRY_ALIAS_MAP.get(key, key[:80])
+
+
+def _validate_country_postal_code(country_code: Optional[str], zip_code: Optional[str]) -> str:
+    zc = str(zip_code or "").strip()
+    if country_code == "in":
+        if not re.fullmatch(r"\d{6}", zc):
+            raise HTTPException(400, "Indian PIN code must be exactly 6 digits (e.g. 560001).")
+    return zc or "00000"
+
+
 def _normalize_property_type(raw_val: Any) -> str:
     val = _enum_str(raw_val, "RESIDENTIAL").strip().upper()
     if val in {"RESIDENTIAL", "VILLA", "APARTMENT", "PENTHOUSE", "ESTATE", "CONDO", "TOWNHOUSE", "MANSION", "HOME", "HOUSE"}:
@@ -829,11 +864,16 @@ def properties_root():
         if not title or not city or not state:
             raise HTTPException(400, "Title, city, and state are required")
         pd["title"], pd["city"], pd["state"] = title, city, state
+        if "locality" in pd:
+            loc_clean = str(pd.get("locality") or "").strip()
+            pd["locality"] = loc_clean[:150] if loc_clean else None
+        if "country" in pd:
+            pd["country"] = _normalize_country_code(pd.get("country"))
 
-        address = str(pd.get("address") or "").strip() or f"{city}, {state}"
+        address = str(pd.get("address") or "").strip() or (f"{pd['locality']}, {city}, {state}" if pd.get("locality") else f"{city}, {state}")
         pd["address"] = address
-        zip_code = str(pd.get("zip_code") or "").strip() or "00000"
-        pd["zip_code"] = zip_code
+        raw_zip = str(pd.get("zip_code") or "").strip()
+        pd["zip_code"] = _validate_country_postal_code(pd.get("country"), raw_zip)
 
         pd["property_type"] = _normalize_property_type(pd.get("property_type"))
         pd["price"] = parse_property_price(raw_pd.get("price"))
@@ -857,8 +897,22 @@ def properties_root():
         pt_up = pt.strip().upper()
         if pt_up in {"RESIDENTIAL", "COMMERCIAL", "OFFICE"}:
             q = q.filter(Property.property_type == pt_up)
+    if (co := request.args.get("country")):
+        norm_co = _normalize_country_code(co)
+        if norm_co and norm_co != "all":
+            q = q.filter(func.lower(Property.country) == norm_co)
+    if (st := request.args.get("state")):
+        st_clean = st.strip()
+        if st_clean and st_clean.lower() != "all":
+            q = q.filter(Property.state.ilike(f"%{st_clean}%"))
     if (ct := request.args.get("city")):
-        q = q.filter(Property.city.ilike(f"%{ct}%"))
+        ct_clean = ct.strip()
+        if ct_clean and ct_clean.lower() != "all":
+            q = q.filter(Property.city.ilike(f"%{ct_clean}%"))
+    if (loc := request.args.get("locality")):
+        q = q.filter(Property.locality.ilike(f"%{loc.strip()}%"))
+    if (zp := (request.args.get("zip_code") or request.args.get("pin_code"))):
+        q = q.filter(Property.zip_code.ilike(f"%{zp.strip()}%"))
     for param, op in [("min_price", lambda v: Property.price >= v), ("max_price", lambda v: Property.price <= v)]:
         if (raw_v := request.args.get(param)):
             try:
@@ -928,6 +982,15 @@ def property_detail(property_id):
     if "listing_type" in d and d["listing_type"] is not None:
         lt = str(d["listing_type"]).strip().lower()
         d["listing_type"] = lt if lt in ("sale", "rent") else "sale"
+    if "locality" in d:
+        loc_clean = str(d.get("locality") or "").strip()
+        d["locality"] = loc_clean[:150] if loc_clean else None
+    if "country" in d:
+        d["country"] = _normalize_country_code(d.get("country"))
+    effective_country = d["country"] if "country" in d else prop.country
+    if "zip_code" in d or ("country" in d and effective_country == "in"):
+        target_zip = d["zip_code"] if "zip_code" in d else prop.zip_code
+        d["zip_code"] = _validate_country_postal_code(effective_country, target_zip)
     _apply_normalized_property_specs(d, effective_type, is_partial=True, existing_prop=prop)
     for k, v in d.items(): setattr(prop, k, v)
     if imgs is not None:
@@ -1356,4 +1419,4 @@ def ai_concierge_chat():
 if __name__ == "__main__":
     from werkzeug.serving import run_simple
     print("\n" + "=" * 60 + "\n  [+] Pure Flask Platform Running at: http://127.0.0.1:8000\n" + "=" * 60 + "\n")
-    run_simple("127.0.0.1", 8000, app, use_reloader=True, use_debugger=True)
+    run_simple("127.0.0.1", 8000, app, use_reloader=True, use_debugger=True, threaded=True)

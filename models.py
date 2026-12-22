@@ -53,8 +53,10 @@ class Property(Base):
     title = Column(String(255), nullable=False)
     description = Column(Text)
     address = Column(String(500), nullable=False)
+    locality = Column(String(150), nullable=True)
     city = Column(String(100), nullable=False)
     state = Column(String(100), nullable=False)
+    country = Column(String(80), nullable=True)
     zip_code = Column(String(20), nullable=False)
     property_type = Column(Enum(PropertyType), nullable=False)
     listing_type = Column(String(20), default="sale")  # "sale" or "rent"

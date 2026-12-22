@@ -1,6 +1,7 @@
 # Prime Property Platform - Pure Flask WSGI Web Application
-import hashlib, json, os, random, re, sys, time, traceback, uuid, bcrypt
+import hashlib, json, math, os, random, re, sys, time, traceback, uuid, bcrypt
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 from flask import Flask, g, jsonify, make_response, request, send_from_directory, session
 from flask_cors import CORS
@@ -14,13 +15,16 @@ from database import Base, SessionLocal, engine
 from models import AppBandwidthUsage, Client, ConsultantProfile, Consultation, ConsultationRequest, Lead, Property, PropertyImage, Service, ServiceRequest, User, UserSession, VisitorInfo
 from monitoring import calculate_request_bytes, calculate_response_bytes, collect_all_metrics, record_http_bandwidth
 from redis_cache import (
+    RedisSessionInterface,
     cache_delete,
     cache_delete_prefix,
     cache_get_json,
+    cache_get_or_set,
     cache_set_json,
     check_rate_limit,
     get_online_user_ids,
     get_online_users_count,
+    get_redis_health,
     is_token_revoked,
     mark_user_online,
     remove_user_online,
@@ -40,6 +44,7 @@ if config.BEHIND_PROXY:
 CORS(app, supports_credentials=True)
 app.config.update(SECRET_KEY=config.SECRET_KEY, DEBUG=config.DEBUG, SESSION_COOKIE_NAME=config.SESSION_COOKIE_NAME, SESSION_COOKIE_SECURE=config.SESSION_COOKIE_SECURE,
                    SESSION_COOKIE_HTTPONLY=config.SESSION_COOKIE_HTTPONLY, SESSION_COOKIE_SAMESITE=config.SESSION_COOKIE_SAMESITE, PERMANENT_SESSION_LIFETIME=config.PERMANENT_SESSION_LIFETIME)
+app.session_interface = RedisSessionInterface(app.session_interface)
 try: Base.metadata.create_all(bind=engine)
 except Exception as e: print(f"DB init note: {e}")
 @app.before_request
@@ -142,14 +147,34 @@ def _enforce_rate_limit(scope: str, limit: int, window_seconds: int, identifier:
     allowed, retry_after = check_rate_limit(f"{scope}:{ip}{ident}", limit, window_seconds)
     if not allowed:
         raise HTTPException(429, f"Too many requests. Please try again in {retry_after} seconds.", {"Retry-After": str(retry_after)})
-def _invalidate_property_caches(prop_id: Optional[int] = None) -> None:
+def _invalidate_user_caches(user_id: Optional[int] = None) -> None:
+    if user_id is not None:
+        cache_delete(
+            f"user:{user_id}:dashboard",
+            f"user:{user_id}:my_props",
+            f"owner:{user_id}:props",
+            f"owner:{user_id}:stats",
+        )
+    else:
+        cache_delete_prefix("user:")
+        cache_delete_prefix("owner:")
+def _invalidate_property_caches(prop_id: Optional[int] = None, owner_id: Optional[int] = None) -> None:
     cache_delete_prefix("props:list:")
     cache_delete_prefix("market_trends:")
-    cache_delete("admin:stats", "admin:prop_dist", "admin:revenue")
+    cache_delete_prefix("user:")
+    cache_delete_prefix("admin:")
+    if owner_id is not None:
+        cache_delete(f"owner:{owner_id}:props", f"owner:{owner_id}:stats")
+    else:
+        cache_delete_prefix("owner:")
     if prop_id is not None:
         cache_delete(f"props:item:{prop_id}")
-def _invalidate_consultant_caches() -> None:
-    cache_delete("consultants:list", "admin:stats", "admin:consultants")
+def _invalidate_consultant_caches(consultant_id: Optional[int] = None) -> None:
+    cache_delete("consultants:list", "admin:stats", "admin:consultants", "admin:leads", "admin:lead_sources", "admin:lead_analytics")
+    if consultant_id is not None:
+        cache_delete(f"consultant:{consultant_id}:stats")
+    else:
+        cache_delete_prefix("consultant:")
 def _invalidate_admin_caches() -> None:
     cache_delete_prefix("admin:")
 def get_user_by_email(db: Session, email: str) -> Optional[User]:
@@ -287,17 +312,100 @@ def create_visitor_info():
 @app.route("/api/user/dashboard-summary", methods=["GET"])
 def get_user_dashboard_summary():
     db, u = g.db, get_current_user_from_request(g.db)
-    u_cons, u_reqs = db.query(Consultation).filter(Consultation.user_id == u.id).all(), db.query(ServiceRequest).filter(ServiceRequest.user_id == u.id).all()
-    curated = [{"id": p.id, "title": p.title, "price": p.price, "city": p.city, "state": p.state, "bedrooms": p.bedrooms, "bathrooms": p.bathrooms, "square_feet": p.area_sqft, "area_sqft": p.area_sqft, "property_type": _enum_str(p.property_type, "RESIDENTIAL"), "featured_image": p.images[0].image_url if p.images else "/images/luxury_villa.png"} for p in db.query(Property).filter(Property.is_available == True).order_by(Property.created_at.desc()).limit(6).all()]
-    return to_response({"user": {"id": u.id, "first_name": u.first_name, "last_name": u.last_name, "email": u.email, "phone": u.phone or "", "user_type": get_user_type_str(u), "location": u.location or "", "is_admin": u.is_admin}, "stats": {"active_inquiries": len(u_cons), "service_requests": len(u_reqs), "available_properties": db.query(Property).filter(Property.is_available == True).count(), "portfolio_status": "VIP Premium Client"}, "recent_consultations": [{"id": c.id, "company": c.company or "Private Investor", "budget": c.budget or "Flexible", "timeline": c.timeline or "Immediate", "status": c.status or "In Review", "created_at": c.created_at.isoformat() if getattr(c, "created_at", None) else None} for c in u_cons[:5]], "recent_service_requests": [{"id": r.id, "service_type": r.service_type, "status": r.status, "preferred_date": r.scheduled_date.isoformat() if getattr(r, "scheduled_date", None) else None, "notes": r.description or ""} for r in u_reqs[:5]], "curated_listings": curated})
+    def _build():
+        u_cons, u_reqs = db.query(Consultation).filter(Consultation.user_id == u.id).all(), db.query(ServiceRequest).filter(ServiceRequest.user_id == u.id).all()
+        curated = [{"id": p.id, "title": p.title, "price": p.price, "city": p.city, "state": p.state, "bedrooms": p.bedrooms, "bathrooms": p.bathrooms, "square_feet": p.area_sqft, "area_sqft": p.area_sqft, "property_type": _enum_str(p.property_type, "RESIDENTIAL"), "featured_image": p.images[0].image_url if p.images else "/images/luxury_villa.png"} for p in db.query(Property).filter(Property.is_available == True).order_by(Property.created_at.desc()).limit(6).all()]
+        return {"user": {"id": u.id, "first_name": u.first_name, "last_name": u.last_name, "email": u.email, "phone": u.phone or "", "user_type": get_user_type_str(u), "location": u.location or "", "is_admin": u.is_admin}, "stats": {"active_inquiries": len(u_cons), "service_requests": len(u_reqs), "available_properties": db.query(Property).filter(Property.is_available == True).count(), "portfolio_status": "VIP Premium Client"}, "recent_consultations": [{"id": c.id, "company": c.company or "Private Investor", "budget": c.budget or "Flexible", "timeline": c.timeline or "Immediate", "status": c.status or "In Review", "created_at": c.created_at.isoformat() if getattr(c, "created_at", None) else None} for c in u_cons[:5]], "recent_service_requests": [{"id": r.id, "service_type": r.service_type, "status": r.status, "preferred_date": r.scheduled_date.isoformat() if getattr(r, "scheduled_date", None) else None, "notes": r.description or ""} for r in u_reqs[:5]], "curated_listings": curated}
+    return jsonify(cache_get_or_set(f"user:{u.id}:dashboard", 30, _build))
 @app.route("/api/users/me", methods=["GET", "PUT", "DELETE"])
 def current_user_route():
     db, u = g.db, get_current_user_from_request(g.db)
     if request.method == "GET": return to_response(u)
-    if request.method == "DELETE": u.is_active = False; db.commit(); return to_response({"message": "Account deactivated successfully"})
+    if request.method == "DELETE":
+        u.is_active = False; db.commit()
+        _invalidate_user_caches(u.id); _invalidate_admin_caches(); _invalidate_consultant_caches(u.id)
+        return to_response({"message": "Account deactivated successfully"})
     d = UserUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True)
     for k, v in d.items(): setattr(u, k, v)
-    db.commit(); db.refresh(u); return to_response(u)
+    db.commit(); db.refresh(u)
+    _invalidate_user_caches(u.id); _invalidate_admin_caches(); _invalidate_consultant_caches(u.id)
+    return to_response(u)
+_PRICE_UNIT_EXPONENTS = {
+    "lakh": 5,
+    "lakhs": 5,
+    "lac": 5,
+    "lacs": 5,
+    "cr": 7,
+    "crore": 7,
+    "crores": 7,
+}
+
+
+def parse_property_price(raw_price: Any) -> float:
+    """Parse numeric or Indian shorthand price (Lakh/Lac/Cr/Crore) into numeric float."""
+    if isinstance(raw_price, bool) or raw_price is None:
+        raise HTTPException(400, "Valid price is required (e.g. 50 Lakh, 1.5 Cr, or 4850000).")
+    if isinstance(raw_price, (int, float)):
+        val = float(raw_price)
+        if not math.isfinite(val) or val <= 0:
+            raise HTTPException(400, "Price must be greater than 0.")
+        if val > 1e15:
+            raise HTTPException(400, "Entered price exceeds the maximum allowed limit.")
+        return round(val, 2)
+
+    text = str(raw_price).strip()
+    if text.startswith("₹"):
+        text = text[1:].strip()
+    if not text:
+        raise HTTPException(400, "Valid price is required (e.g. 50 Lakh, 1.5 Cr, or 4850000).")
+    if "-" in text:
+        raise HTTPException(400, "Price cannot be negative.")
+    if re.search(r"[^0-9a-zA-Z.\s,]", text):
+        raise HTTPException(400, "Invalid characters in price. Use numbers, decimal points, spaces, and units like Lakh or Cr.")
+
+    m = re.fullmatch(r"([0-9.,]+)(?:\s*([a-zA-Z]+))?", text)
+    if not m:
+        raise HTTPException(400, "Invalid price format. Enter an amount like 50 Lakh, 1.5 Cr, or 4850000.")
+
+    num_raw, unit_raw = m.group(1), m.group(2)
+    if "," in num_raw:
+        indian_ok = re.fullmatch(r"\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?", num_raw)
+        intl_ok = re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", num_raw)
+        if not (indian_ok or intl_ok):
+            raise HTTPException(400, "Invalid number format in price. Use a decimal point for fractions (e.g. 1.5 Cr).")
+        num_clean = num_raw.replace(",", "")
+    else:
+        num_clean = num_raw
+
+    if num_clean.count(".") > 1 or not re.fullmatch(r"(?:\d+(?:\.\d+)?|\.\d+)", num_clean):
+        raise HTTPException(400, "Invalid numeric value in price (e.g. 50 Lakh, 1.5 Cr, or 4850000).")
+
+    exp = 0
+    if unit_raw:
+        unit_key = unit_raw.lower()
+        if unit_key not in _PRICE_UNIT_EXPONENTS:
+            raise HTTPException(
+                400,
+                f"Unsupported price unit '{unit_raw}'. Use Lakh, Lakhs, Lac, Lacs, Cr, Crore, or Crores.",
+            )
+        exp = _PRICE_UNIT_EXPONENTS[unit_key]
+
+    try:
+        dec_val = Decimal(num_clean) * (Decimal(10) ** exp)
+    except InvalidOperation:
+        raise HTTPException(400, "Invalid numeric value in price.")
+
+    if dec_val <= 0:
+        raise HTTPException(400, "Price must be greater than 0.")
+    if dec_val > Decimal("1000000000000000"):
+        raise HTTPException(400, "Entered price exceeds the maximum allowed limit.")
+
+    rounded = float(round(dec_val, 2))
+    if rounded <= 0:
+        raise HTTPException(400, "Price must be greater than 0.")
+    return rounded
+
+
 def _normalize_property_type(raw_val: Any) -> str:
     val = _enum_str(raw_val, "RESIDENTIAL").strip().upper()
     if val in {"RESIDENTIAL", "VILLA", "APARTMENT", "PENTHOUSE", "ESTATE", "CONDO", "TOWNHOUSE", "MANSION", "HOME", "HOUSE"}:
@@ -362,38 +470,46 @@ def modify_user_by_admin(user_id):
         db.query(ConsultationRequest).filter(or_(ConsultationRequest.owner_id == user_id, ConsultationRequest.consultant_id == user_id)).delete()
         active_sessions.pop(user_id, None); remove_user_online(user_id)
         db.delete(target); db.commit()
-        _invalidate_property_caches(); _invalidate_consultant_caches(); _invalidate_admin_caches()
+        _invalidate_user_caches(user_id); _invalidate_property_caches(owner_id=user_id); _invalidate_consultant_caches(user_id); _invalidate_admin_caches()
         return to_response({"message": "User deleted successfully"})
     d = UserUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True)
     if "email" in d and d["email"] != target.email and db.query(User).filter(User.email == d["email"], User.id != user_id).first(): raise HTTPException(400, "Email already registered")
     for k, v in d.items(): setattr(target, k, v)
     db.commit(); db.refresh(target)
-    _invalidate_consultant_caches(); _invalidate_admin_caches()
+    _invalidate_user_caches(user_id); _invalidate_consultant_caches(user_id); _invalidate_admin_caches()
     return to_response(target)
 @app.route("/api/admin/users/stats", methods=["GET"])
 def get_admin_users_stats():
     db, u = g.db, require_admin()
     if get_user_type_str(u) != "admin": raise HTTPException(403, "Access denied. Admin access only.")
-    base = db.query(User).filter(User.user_type != "admin", User.is_admin == False)
-    tot, act, inact = base.count(), base.filter(User.is_active == True).count(), base.filter(User.is_active == False).count()
-    now = datetime.now(); ms = datetime(now.year, now.month, 1); lms = datetime(now.year, now.month - 1, 1) if now.month > 1 else datetime(now.year - 1, 12, 1)
-    tm, lm = base.filter(User.created_at >= ms).count(), base.filter(User.created_at >= lms, User.created_at < ms).count()
-    act_tm, act_lm = base.filter(User.is_active == True, User.created_at >= ms).count(), base.filter(User.is_active == True, User.created_at >= lms, User.created_at < ms).count()
-    return to_response({"total_users": tot, "active_users": act, "inactive_users": inact, "monthly_change": tm - lm, "active_monthly_change": act_tm - act_lm, "inactive_monthly_change": base.filter(User.is_active == False, User.created_at >= ms).count() - base.filter(User.is_active == False, User.created_at >= lms, User.created_at < ms).count()})
+    def _build():
+        base = db.query(User).filter(User.user_type != "admin", User.is_admin == False)
+        tot, act, inact = base.count(), base.filter(User.is_active == True).count(), base.filter(User.is_active == False).count()
+        now = datetime.now(); ms = datetime(now.year, now.month, 1); lms = datetime(now.year, now.month - 1, 1) if now.month > 1 else datetime(now.year - 1, 12, 1)
+        tm, lm = base.filter(User.created_at >= ms).count(), base.filter(User.created_at >= lms, User.created_at < ms).count()
+        act_tm, act_lm = base.filter(User.is_active == True, User.created_at >= ms).count(), base.filter(User.is_active == True, User.created_at >= lms, User.created_at < ms).count()
+        return {"total_users": tot, "active_users": act, "inactive_users": inact, "monthly_change": tm - lm, "active_monthly_change": act_tm - act_lm, "inactive_monthly_change": base.filter(User.is_active == False, User.created_at >= ms).count() - base.filter(User.is_active == False, User.created_at >= lms, User.created_at < ms).count()}
+    return jsonify(cache_get_or_set("admin:user_stats", 30, _build))
 @app.route("/api/owner/profile", methods=["GET", "PUT"])
 def owner_profile():
     db, u = g.db, check_role("owner")
     if request.method == "GET": return to_response(u)
     d = request.get_json(silent=True) or {}; [setattr(u, k, d[k]) for k in ("first_name", "last_name", "email", "phone", "company", "location", "profile_image") if k in d]
-    db.commit(); db.refresh(u); return to_response({"message": "Profile updated successfully", "user": {col.name: getattr(u, col.name) for col in u.__table__.columns if col.name != "hashed_password"}})
+    db.commit(); db.refresh(u)
+    _invalidate_user_caches(u.id); _invalidate_property_caches(owner_id=u.id)
+    return to_response({"message": "Profile updated successfully", "user": {col.name: getattr(u, col.name) for col in u.__table__.columns if col.name != "hashed_password"}})
 @app.route("/api/owner/properties", methods=["GET"])
-def get_owner_properties(): return to_response(g.db.query(Property).filter(Property.owner_id == check_role("owner").id).all())
+def get_owner_properties():
+    owner = check_role("owner")
+    return jsonify(cache_get_or_set(f"owner:{owner.id}:props", 120, lambda: serialize_model(g.db.query(Property).filter(Property.owner_id == owner.id).all())))
 @app.route("/api/owner/stats", methods=["GET"])
 def get_owner_stats():
     u = check_role("owner")
-    props = g.db.query(Property).filter(Property.owner_id == u.id).all(); tot, tot_val = len(props), sum((p.price for p in props if p.price))
-    pt_vals = [_enum_str(p.property_type).lower() for p in props]
-    return to_response({"total_properties": tot, "total_value": tot_val, "available_properties": len([p for p in props if p.is_available]), "avg_property_value": tot_val / tot if tot else 0, "properties_by_type": {"residential": pt_vals.count("residential"), "commercial": pt_vals.count("commercial"), "office": pt_vals.count("office")}})
+    def _build():
+        props = g.db.query(Property).filter(Property.owner_id == u.id).all(); tot, tot_val = len(props), sum((p.price for p in props if p.price))
+        pt_vals = [_enum_str(p.property_type).lower() for p in props]
+        return {"total_properties": tot, "total_value": tot_val, "available_properties": len([p for p in props if p.is_available]), "avg_property_value": tot_val / tot if tot else 0, "properties_by_type": {"residential": pt_vals.count("residential"), "commercial": pt_vals.count("commercial"), "office": pt_vals.count("office")}}
+    return jsonify(cache_get_or_set(f"owner:{u.id}:stats", 60, _build))
 @app.route("/api/owner/contact-info", methods=["GET"])
 def get_owner_contact_info():
     u = check_role("owner")
@@ -433,13 +549,7 @@ def properties_root():
         zip_code = str(pd.get("zip_code") or "").strip() or "00000"
         pd["zip_code"] = zip_code
 
-        try:
-            price = float(pd.get("price"))
-        except (TypeError, ValueError):
-            raise HTTPException(400, "Valid numeric price is required")
-        if price < 0:
-            raise HTTPException(400, "Price cannot be negative")
-        pd["price"] = price
+        pd["price"] = parse_property_price(raw_pd.get("price"))
 
         for int_col in ("bedrooms", "bathrooms"):
             if int_col in pd and pd[int_col] != "":
@@ -461,7 +571,7 @@ def properties_root():
         prop = Property(**pd, owner_id=owner_id); db.add(prop); db.commit(); db.refresh(prop)
         for idx, iu in enumerate(imgs): (db.add(PropertyImage(property_id=prop.id, image_url=iu.strip(), is_primary=idx == 0)) if iu and str(iu).strip() else None)
         if imgs: db.commit(); db.refresh(prop)
-        _invalidate_property_caches(prop.id)
+        _invalidate_property_caches(prop.id, owner_id=owner_id)
         return to_response(prop), 201
     q_key = hashlib.md5(json.dumps(sorted(request.args.items())).encode("utf-8")).hexdigest()
     cache_key = f"props:list:{q_key}"
@@ -479,12 +589,21 @@ def properties_root():
             try:
                 q = q.filter(op(float(raw_v)))
             except ValueError:
-                pass
-    payload = serialize_model(q.order_by(Property.id.desc()).offset(request.args.get("skip", 0, type=int)).limit(request.args.get("limit", 100, type=int)).all())
+                try:
+                    q = q.filter(op(parse_property_price(raw_v)))
+                except HTTPException:
+                    pass
+    sort_param = (request.args.get("sort") or "").strip().lower()
+    order_col = Property.price.asc() if sort_param == "price_asc" else (
+        Property.price.desc() if sort_param == "price_desc" else Property.id.desc()
+    )
+    payload = serialize_model(q.order_by(order_col).offset(request.args.get("skip", 0, type=int)).limit(request.args.get("limit", 100, type=int)).all())
     cache_set_json(cache_key, payload, 180)
     return jsonify(payload)
 @app.route("/api/properties/my-properties", methods=["GET"])
-def get_my_properties(): return to_response(g.db.query(Property).filter(Property.owner_id == get_current_user_from_request(g.db).id).all())
+def get_my_properties():
+    u = get_current_user_from_request(g.db)
+    return jsonify(cache_get_or_set(f"user:{u.id}:my_props", 120, lambda: serialize_model(g.db.query(Property).filter(Property.owner_id == u.id).all())))
 @app.route("/api/properties/<int:property_id>", methods=["GET", "PUT", "DELETE"])
 def property_detail(property_id):
     if request.method == "GET":
@@ -499,25 +618,30 @@ def property_detail(property_id):
         return jsonify(payload)
     u = get_current_user_from_request(db)
     if prop.owner_id != u.id and not is_admin_or_staff(u): raise HTTPException(403, "Not enough permissions")
+    prop_owner_id = prop.owner_id
     if request.method == "DELETE":
         db.query(PropertyImage).filter(PropertyImage.property_id == prop.id).delete()
         db.query(ServiceRequest).filter(ServiceRequest.property_id == prop.id).update({"property_id": None})
         db.delete(prop); db.commit()
-        _invalidate_property_caches(property_id)
+        _invalidate_property_caches(property_id, owner_id=prop_owner_id)
         return to_response({"message": "Property deleted successfully"})
     d = PropertyUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True); imgs = d.pop("image_urls", None)
     if "property_type" in d and d["property_type"] is not None:
         d["property_type"] = _normalize_property_type(d["property_type"])
+    if "price" in d:
+        d["price"] = parse_property_price(d["price"])
     for k, v in d.items(): setattr(prop, k, v)
     if imgs is not None:
         db.query(PropertyImage).filter(PropertyImage.property_id == prop.id).delete()
         [db.add(PropertyImage(property_id=prop.id, image_url=iu.strip(), is_primary=idx == 0)) for idx, iu in enumerate(imgs) if iu and iu.strip()]
     db.commit(); db.refresh(prop)
-    _invalidate_property_caches(property_id)
+    _invalidate_property_caches(property_id, owner_id=prop_owner_id)
     return to_response(prop)
 @app.route("/api/properties/upload-media", methods=["POST"])
 def upload_property_media():
-    u, f = get_current_user_from_request(g.db), request.files.get("file")
+    u = get_current_user_from_request(g.db)
+    _enforce_rate_limit("upload_media", 30, 60, str(u.id))
+    f = request.files.get("file")
     if not f: raise HTTPException(400, "No file uploaded")
     ext = os.path.splitext(f.filename)[1].lower()
     if ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm", ".mov", ".m4v"}: raise HTTPException(400, "Unsupported file format")
@@ -529,10 +653,11 @@ def upload_property_media():
 def consultations_root():
     db, u = g.db, get_current_user_from_request(g.db)
     if request.method == "GET": return to_response(db.query(Consultation).filter(Consultation.user_id == u.id).all())
+    _enforce_rate_limit("consultations", 15, 300, str(u.id))
     cd = ConsultationCreate(**(request.get_json(silent=True) or {})).dict()
     cd.update(property_types=str(cd.get("property_types")), challenges=str(cd.get("challenges")), features=str(cd.get("features")), user_id=u.id)
     c = Consultation(**cd); db.add(c); db.commit(); db.refresh(c)
-    _invalidate_admin_caches()
+    _invalidate_admin_caches(); _invalidate_user_caches(u.id)
     return to_response(c)
 @app.route("/api/consultations/<int:cid>", methods=["GET"])
 def get_consultation(cid):
@@ -549,27 +674,29 @@ def update_consultation_status(cid):
     require_admin(); d = request.get_json(silent=True) or {}; st, c = d.get("status") or d.get("new_status") or request.args.get("status") or request.args.get("new_status"), g.db.query(Consultation).get(cid)
     if not c: raise HTTPException(404, "Consultation not found")
     c.status = st; g.db.commit()
-    _invalidate_admin_caches()
+    _invalidate_admin_caches(); _invalidate_user_caches(c.user_id)
     return to_response({"message": f"Consultation status updated to {st}"})
 @app.route("/api/services", methods=["GET", "POST"], strict_slashes=False)
 def services_root():
     db, u = g.db, get_current_user_from_request(g.db)
     if request.method == "GET": return to_response(db.query(ServiceRequest).filter(ServiceRequest.user_id == u.id).all())
+    _enforce_rate_limit("services", 20, 300, str(u.id))
     sd = ServiceRequestCreate(**(request.get_json(silent=True) or {})).dict()
     sr = ServiceRequest(**sd, user_id=u.id); db.add(sr); db.commit(); db.refresh(sr)
-    _invalidate_admin_caches()
+    _invalidate_admin_caches(); _invalidate_user_caches(u.id)
     return to_response(sr)
 @app.route("/api/services/<int:sid>", methods=["GET", "PUT", "DELETE"])
 def service_detail(sid):
     db, u = g.db, get_current_user_from_request(g.db); sr = db.query(ServiceRequest).get(sid)
     if not sr or (sr.user_id != u.id and not is_admin_or_staff(u)): raise HTTPException(404, "Service request not found")
     if request.method == "GET": return to_response(sr)
+    sr_uid = sr.user_id
     if request.method == "DELETE":
-        db.delete(sr); db.commit(); _invalidate_admin_caches()
+        db.delete(sr); db.commit(); _invalidate_admin_caches(); _invalidate_user_caches(sr_uid)
         return to_response({"message": "Service request deleted successfully"})
     d = ServiceRequestUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True)
     for k, v in d.items(): setattr(sr, k, v)
-    db.commit(); db.refresh(sr); _invalidate_admin_caches(); return to_response(sr)
+    db.commit(); db.refresh(sr); _invalidate_admin_caches(); _invalidate_user_caches(sr_uid); return to_response(sr)
 @app.route("/api/services/admin/all", methods=["GET"])
 def get_all_services():
     require_admin(); q = g.db.query(ServiceRequest)
@@ -590,24 +717,34 @@ def consultant_profile():
     d = ConsultantProfileUpdate(**(request.get_json(silent=True) or {})).dict(exclude_unset=True)
     for k, v in d.items(): setattr(prof, k, v)
     db.commit(); db.refresh(prof)
-    _invalidate_consultant_caches()
+    _invalidate_consultant_caches(u.id)
     return to_response(prof)
 @app.route("/api/consultant/stats", methods=["GET"])
 def get_consultant_stats():
-    db, u = g.db, check_consultant(); p = db.query(ConsultantProfile).filter(ConsultantProfile.user_id == u.id).first()
-    return to_response({"active_clients": db.query(Client).filter(Client.consultant_id == u.id, Client.status == "active").count(), "total_clients": db.query(Client).filter(Client.consultant_id == u.id).count(), "active_leads": db.query(Lead).filter(Lead.consultant_id == u.id, Lead.status.in_(["new", "contacted", "qualified", "proposal", "negotiation"])).count(), "total_leads": db.query(Lead).filter(Lead.consultant_id == u.id).count(), "properties_sold": p.properties_sold if p else 0, "total_sales_volume": p.total_sales_volume if p else 0, "years_experience": p.years_experience if p else 0, "client_satisfaction": p.client_satisfaction if p else 0})
+    db, u = g.db, check_consultant()
+    def _build():
+        p = db.query(ConsultantProfile).filter(ConsultantProfile.user_id == u.id).first()
+        return {"active_clients": db.query(Client).filter(Client.consultant_id == u.id, Client.status == "active").count(), "total_clients": db.query(Client).filter(Client.consultant_id == u.id).count(), "active_leads": db.query(Lead).filter(Lead.consultant_id == u.id, Lead.status.in_(["new", "contacted", "qualified", "proposal", "negotiation"])).count(), "total_leads": db.query(Lead).filter(Lead.consultant_id == u.id).count(), "properties_sold": p.properties_sold if p else 0, "total_sales_volume": p.total_sales_volume if p else 0, "years_experience": p.years_experience if p else 0, "client_satisfaction": p.client_satisfaction if p else 0}
+    return jsonify(cache_get_or_set(f"consultant:{u.id}:stats", 60, _build))
 def crud_consultant(model, item_id=None, create_schema=None, update_schema=None):
     db, u = g.db, check_consultant()
     if request.method == "GET": return to_response(db.query(model).filter(model.consultant_id == u.id).all())
     if request.method == "POST":
         d = (create_schema(**(request.get_json(silent=True) or {})).dict() if create_schema else (request.get_json(silent=True) or {}))
-        obj = model(**d, consultant_id=u.id); db.add(obj); db.commit(); db.refresh(obj); return to_response(obj)
+        obj = model(**d, consultant_id=u.id); db.add(obj); db.commit(); db.refresh(obj)
+        _invalidate_consultant_caches(u.id); _invalidate_admin_caches()
+        return to_response(obj)
     obj = db.query(model).get(item_id)
     if not obj or obj.consultant_id != u.id: raise HTTPException(404, f"{model.__name__} not found")
-    if request.method == "DELETE": db.delete(obj); db.commit(); return to_response({"message": f"{model.__name__} deleted successfully"})
+    if request.method == "DELETE":
+        db.delete(obj); db.commit()
+        _invalidate_consultant_caches(u.id); _invalidate_admin_caches()
+        return to_response({"message": f"{model.__name__} deleted successfully"})
     d = (update_schema(**(request.get_json(silent=True) or {})).dict(exclude_unset=True) if update_schema else (request.get_json(silent=True) or {}))
     for k, v in d.items(): setattr(obj, k, v)
-    db.commit(); db.refresh(obj); return to_response(obj)
+    db.commit(); db.refresh(obj)
+    _invalidate_consultant_caches(u.id); _invalidate_admin_caches()
+    return to_response(obj)
 @app.route("/api/consultant/clients", methods=["GET", "POST"])
 @app.route("/api/consultant/clients/<int:cid>", methods=["PUT", "DELETE"])
 def consultant_clients(cid=None): return crud_consultant(Client, item_id=cid, create_schema=ClientCreate, update_schema=ClientUpdate)
@@ -646,7 +783,9 @@ def consultant_requests():
     allowed_cols = {c.name for c in ConsultationRequest.__table__.columns} - {"id", "owner_id", "owner_name", "owner_email", "owner_phone", "status", "created_at", "updated_at"}
     fields = {k: v for k, v in d.items() if k in allowed_cols}
     cr = ConsultationRequest(**fields, owner_id=u.id, owner_name=f"{u.first_name} {u.last_name}".strip(), owner_email=u.email, owner_phone=u.phone)
-    db.add(cr); db.commit(); db.refresh(cr); return to_response(cr)
+    db.add(cr); db.commit(); db.refresh(cr)
+    _invalidate_consultant_caches(cr.consultant_id); _invalidate_admin_caches()
+    return to_response(cr)
 @app.route("/api/consultant/consultation-requests/<int:rid>", methods=["GET"])
 def get_consultation_request_item(rid):
     u, cr = check_consultant(), g.db.query(ConsultationRequest).get(rid)
@@ -662,7 +801,8 @@ def update_cr_action(rid, act):
         d = request.get_json(silent=True) or {}; (setattr(cr, "scheduled_date", _parse_iso_dt(d["scheduled_date"])) if d.get("scheduled_date") else None); (setattr(cr, "scheduled_time", d["scheduled_time"]) if d.get("scheduled_time") else None)
     elif act == "complete" and cr.status != "scheduled": raise HTTPException(400, "Only scheduled consultations can be completed")
     cr.status, cr.updated_at = {"accept": "accepted", "reject": "rejected", "schedule": "scheduled", "complete": "completed"}.get(act, cr.status), func.now()
-    db.commit(); return to_response({"message": f"Consultation request {cr.status}"})
+    db.commit(); _invalidate_consultant_caches(u.id); _invalidate_admin_caches()
+    return to_response({"message": f"Consultation request {cr.status}"})
 
 @app.route("/api/admin/dashboard/test", methods=["GET"])
 def test_admin_dashboard(): require_admin(); return to_response({"status": "success", "message": "Admin dashboard API is working", "total_users": g.db.query(User).count(), "user_type": get_user_type_str(get_current_user_from_request(g.db))})
@@ -678,21 +818,43 @@ def get_admin_dashboard_stats():
     payload = {"total_users": tot_u, "total_owners": db.query(User).filter(User.user_type == "owner").count(), "total_consultants": db.query(User).filter(User.user_type == "consultant").count(), "total_properties": tot_p, "active_properties": db.query(Property).filter(Property.is_available == True).count(), "total_consultations": db.query(Consultation).count(), "pending_consultations": db.query(Consultation).filter(Consultation.status == "pending").count(), "total_service_requests": db.query(ServiceRequest).count(), "pending_service_requests": db.query(ServiceRequest).filter(ServiceRequest.status == "pending").count(), "total_revenue": rev, "monthly_revenue": rev // 12, "growth_rate": 15.4, "active_users": db.query(User).filter(User.is_active == True).count(), "online_users": online_cnt, "occupancy_rate": 92.5, "collection_rate": 96.8}
     cache_set_json("admin:stats", payload, 30)
     return jsonify(payload)
+@app.route("/api/redis/health", methods=["GET"])
+def redis_health_check():
+    health = get_redis_health()
+    try:
+        curr = get_current_user_from_request(g.db)
+        if is_admin_or_staff(curr):
+            return jsonify(health)
+    except HTTPException:
+        pass
+    return jsonify({
+        "enabled": health.get("enabled"),
+        "connected": health.get("connected"),
+        "mode": health.get("mode"),
+        "ping_ms": health.get("ping_ms"),
+    })
 @app.route("/api/admin/dashboard/system-metrics", methods=["GET"])
 def get_system_metrics():
     require_admin()
-    return jsonify(collect_all_metrics(online_users_fallback=len(active_sessions)))
+    payload = collect_all_metrics(online_users_fallback=len(active_sessions))
+    payload["redis"] = get_redis_health()
+    return jsonify(payload)
 @app.route("/api/admin/dashboard/users", methods=["GET"])
-def get_admin_dashboard_users(): require_admin(); return to_response(g.db.query(User).order_by(desc(User.created_at)).limit(5).all())
+def get_admin_dashboard_users():
+    require_admin()
+    return jsonify(cache_get_or_set("admin:recent_users", 30, lambda: serialize_model(g.db.query(User).order_by(desc(User.created_at)).limit(5).all())))
 @app.route("/api/admin/dashboard/consultants", methods=["GET"])
 def get_admin_dashboard_consultants():
     db = g.db; require_admin()
-    return to_response([{"id": c.id, "name": f"{c.first_name} {c.last_name}", "email": c.email, "phone": c.phone, "specialization": p.specialization if (p := db.query(ConsultantProfile).filter(ConsultantProfile.user_id == c.id).first()) else "Luxury Estates", "clients_count": db.query(Client).filter(Client.consultant_id == c.id).count(), "leads_count": db.query(Lead).filter(Lead.consultant_id == c.id).count(), "rating": p.client_satisfaction if p else 4.9} for c in db.query(User).filter(User.user_type == "consultant").all()])
+    return jsonify(cache_get_or_set("admin:consultants", 60, lambda: [{"id": c.id, "name": f"{c.first_name} {c.last_name}", "email": c.email, "phone": c.phone, "specialization": p.specialization if (p := db.query(ConsultantProfile).filter(ConsultantProfile.user_id == c.id).first()) else "Luxury Estates", "clients_count": db.query(Client).filter(Client.consultant_id == c.id).count(), "leads_count": db.query(Lead).filter(Lead.consultant_id == c.id).count(), "rating": p.client_satisfaction if p else 4.9} for c in db.query(User).filter(User.user_type == "consultant").all()]))
 @app.route("/api/admin/dashboard/activity", methods=["GET"])
 def get_admin_dashboard_activity():
-    db, s8 = g.db, datetime.now() - timedelta(days=8); require_admin()
-    acts = [{"type": "user_registration", "title": "New User Registration", "description": f"{x.first_name} {x.last_name} registered as {x.user_type}", "timestamp": x.created_at, "icon": "fas fa-user-plus"} for x in db.query(User).filter(User.created_at >= s8).order_by(desc(User.created_at)).limit(10)] + [{"type": "property_added", "title": "Property Added", "description": f"New property '{x.title}' added", "timestamp": x.created_at, "icon": "fas fa-building"} for x in db.query(Property).filter(Property.created_at >= s8).order_by(desc(Property.created_at)).limit(10)] + [{"type": "consultation_request", "title": "Consultation Request", "description": f"Consultation request from {x.first_name} {x.last_name}", "timestamp": x.created_at, "icon": "fas fa-comments"} for x in db.query(Consultation).filter(Consultation.created_at >= s8).order_by(desc(Consultation.created_at)).limit(10)] + [{"type": "service_request", "title": "Service Request", "description": f"Service request: {x.service_type}", "timestamp": x.created_at, "icon": "fas fa-tools"} for x in db.query(ServiceRequest).filter(ServiceRequest.created_at >= s8).order_by(desc(ServiceRequest.created_at)).limit(10)]
-    return to_response(sorted(acts, key=lambda x: x["timestamp"] or datetime.min, reverse=True))
+    db = g.db; require_admin()
+    def _build():
+        s8 = datetime.now() - timedelta(days=8)
+        acts = [{"type": "user_registration", "title": "New User Registration", "description": f"{x.first_name} {x.last_name} registered as {x.user_type}", "timestamp": x.created_at, "icon": "fas fa-user-plus"} for x in db.query(User).filter(User.created_at >= s8).order_by(desc(User.created_at)).limit(10)] + [{"type": "property_added", "title": "Property Added", "description": f"New property '{x.title}' added", "timestamp": x.created_at, "icon": "fas fa-building"} for x in db.query(Property).filter(Property.created_at >= s8).order_by(desc(Property.created_at)).limit(10)] + [{"type": "consultation_request", "title": "Consultation Request", "description": f"Consultation request from {x.first_name} {x.last_name}", "timestamp": x.created_at, "icon": "fas fa-comments"} for x in db.query(Consultation).filter(Consultation.created_at >= s8).order_by(desc(Consultation.created_at)).limit(10)] + [{"type": "service_request", "title": "Service Request", "description": f"Service request: {x.service_type}", "timestamp": x.created_at, "icon": "fas fa-tools"} for x in db.query(ServiceRequest).filter(ServiceRequest.created_at >= s8).order_by(desc(ServiceRequest.created_at)).limit(10)]
+        return serialize_model(sorted(acts, key=lambda x: x["timestamp"] or datetime.min, reverse=True))
+    return jsonify(cache_get_or_set("admin:activity", 30, _build))
 @app.route("/api/admin/dashboard/revenue", methods=["GET"])
 def get_admin_dashboard_revenue():
     db = g.db; require_admin()
@@ -729,33 +891,44 @@ def get_admin_dashboard_maintenance_analytics():
 @app.route("/api/admin/dashboard/payment-analytics", methods=["GET"])
 def get_admin_dashboard_payment_analytics():
     db = g.db; require_admin()
-    comp, act_u = db.query(ServiceRequest).filter(ServiceRequest.status == "completed").count(), db.query(User).filter(User.is_active == True).count()
-    on_t, late = comp + act_u * 2, db.query(ServiceRequest).filter(ServiceRequest.status.in_(["assigned", "in_progress"])).count()
-    over, part = db.query(ServiceRequest).filter(ServiceRequest.status == "pending", ServiceRequest.created_at < datetime.now() - timedelta(days=7)).count(), max(3, 10); tot = max(1, on_t + late + over + part)
-    return to_response([{"status": st, "label": st, "count": cnt, "percentage": round(cnt / tot * 100, 1)} for st, cnt in [("On Time", on_t), ("Late", late), ("Overdue", over), ("Partial", part)]])
+    def _build():
+        comp, act_u = db.query(ServiceRequest).filter(ServiceRequest.status == "completed").count(), db.query(User).filter(User.is_active == True).count()
+        on_t, late = comp + act_u * 2, db.query(ServiceRequest).filter(ServiceRequest.status.in_(["assigned", "in_progress"])).count()
+        over, part = db.query(ServiceRequest).filter(ServiceRequest.status == "pending", ServiceRequest.created_at < datetime.now() - timedelta(days=7)).count(), max(3, 10); tot = max(1, on_t + late + over + part)
+        return [{"status": st, "label": st, "count": cnt, "percentage": round(cnt / tot * 100, 1)} for st, cnt in [("On Time", on_t), ("Late", late), ("Overdue", over), ("Partial", part)]]
+    return jsonify(cache_get_or_set("admin:payment_analytics", 60, _build))
 @app.route("/api/admin/notifications", methods=["GET"])
 def get_admin_notifications():
-    db, u, ft, lim, s7 = g.db, require_admin(), request.args.get("filter_type"), request.args.get("limit", 50, type=int), datetime.now() - timedelta(days=7)
-    try:
-        notifs = [{"id": f"user_{x.id}", "title": "New User Registration", "message": f"{x.first_name} {x.last_name} registered as {x.user_type}.", "category": "system", "type": "info", "is_read": False, "is_critical": False, "timestamp": x.created_at, "icon": "fas fa-user-plus"} for x in db.query(User).filter(User.created_at >= s7).order_by(desc(User.created_at)).limit(10)] + [{"id": f"property_{x.id}", "title": "Property Added", "message": f'Property "{x.title}" was added.', "category": "system", "type": "info", "is_read": False, "is_critical": False, "timestamp": x.created_at, "icon": "fas fa-building"} for x in db.query(Property).filter(Property.created_at >= s7).order_by(desc(Property.created_at)).limit(10)] + [{"id": f"service_request_{x.id}", "title": "Service Request", "message": f"Service request for {x.service_type} ({x.status}).", "category": "maintenance", "type": "warning" if x.urgency in ["high", "emergency"] else "info", "is_read": False, "is_critical": x.urgency in ["high", "emergency"], "timestamp": x.created_at, "icon": "fas fa-tools"} for x in db.query(ServiceRequest).filter(ServiceRequest.created_at >= s7).order_by(desc(ServiceRequest.created_at)).limit(10)] + [{"id": f"consultation_{x.id}", "title": "Consultation Request", "message": f"Consultation request from {x.first_name} {x.last_name}.", "category": "system", "type": "info", "is_read": False, "is_critical": False, "timestamp": x.created_at, "icon": "fas fa-comments"} for x in db.query(Consultation).filter(Consultation.created_at >= s7).order_by(desc(Consultation.created_at)).limit(10)]
-        if (oc := db.query(ServiceRequest).filter(ServiceRequest.status == "pending", ServiceRequest.created_at < s7, ServiceRequest.urgency.in_(["high", "emergency"])).count()) > 0: notifs.append({"id": "system_alert_pending_services", "title": "System Alert", "message": f"{oc} high-priority requests pending >7 days.", "category": "system", "type": "critical", "is_read": False, "is_critical": True, "timestamp": datetime.now(), "icon": "fas fa-exclamation-triangle"})
-    except Exception as e: notifs = []; print(f"Notif err: {e}")
-    notifs.sort(key=lambda x: x["timestamp"] or datetime.min, reverse=True)
-    filt = {"unread": lambda n: not n.get("is_read"), "critical": lambda n: n.get("is_critical"), "system": lambda n: n.get("category") == "system", "payment": lambda n: n.get("category") == "payment", "maintenance": lambda n: n.get("category") == "maintenance"}.get(ft)
-    return to_response(([n for n in notifs if filt(n)] if filt else notifs)[:lim])
+    db, u, ft, lim = g.db, require_admin(), request.args.get("filter_type"), request.args.get("limit", 50, type=int)
+    def _build():
+        s7 = datetime.now() - timedelta(days=7)
+        try:
+            notifs = [{"id": f"user_{x.id}", "title": "New User Registration", "message": f"{x.first_name} {x.last_name} registered as {x.user_type}.", "category": "system", "type": "info", "is_read": False, "is_critical": False, "timestamp": x.created_at, "icon": "fas fa-user-plus"} for x in db.query(User).filter(User.created_at >= s7).order_by(desc(User.created_at)).limit(10)] + [{"id": f"property_{x.id}", "title": "Property Added", "message": f'Property "{x.title}" was added.', "category": "system", "type": "info", "is_read": False, "is_critical": False, "timestamp": x.created_at, "icon": "fas fa-building"} for x in db.query(Property).filter(Property.created_at >= s7).order_by(desc(Property.created_at)).limit(10)] + [{"id": f"service_request_{x.id}", "title": "Service Request", "message": f"Service request for {x.service_type} ({x.status}).", "category": "maintenance", "type": "warning" if x.urgency in ["high", "emergency"] else "info", "is_read": False, "is_critical": x.urgency in ["high", "emergency"], "timestamp": x.created_at, "icon": "fas fa-tools"} for x in db.query(ServiceRequest).filter(ServiceRequest.created_at >= s7).order_by(desc(ServiceRequest.created_at)).limit(10)] + [{"id": f"consultation_{x.id}", "title": "Consultation Request", "message": f"Consultation request from {x.first_name} {x.last_name}.", "category": "system", "type": "info", "is_read": False, "is_critical": False, "timestamp": x.created_at, "icon": "fas fa-comments"} for x in db.query(Consultation).filter(Consultation.created_at >= s7).order_by(desc(Consultation.created_at)).limit(10)]
+            if (oc := db.query(ServiceRequest).filter(ServiceRequest.status == "pending", ServiceRequest.created_at < s7, ServiceRequest.urgency.in_(["high", "emergency"])).count()) > 0: notifs.append({"id": "system_alert_pending_services", "title": "System Alert", "message": f"{oc} high-priority requests pending >7 days.", "category": "system", "type": "critical", "is_read": False, "is_critical": True, "timestamp": datetime.now(), "icon": "fas fa-exclamation-triangle"})
+        except Exception as e: notifs = []; print(f"Notif err: {e}")
+        notifs.sort(key=lambda x: x["timestamp"] or datetime.min, reverse=True)
+        filt = {"unread": lambda n: not n.get("is_read"), "critical": lambda n: n.get("is_critical"), "system": lambda n: n.get("category") == "system", "payment": lambda n: n.get("category") == "payment", "maintenance": lambda n: n.get("category") == "maintenance"}.get(ft)
+        return serialize_model(([n for n in notifs if filt(n)] if filt else notifs)[:lim])
+    return jsonify(cache_get_or_set(f"admin:notifications:{ft or 'all'}:{lim}", 30, _build))
 @app.route("/api/admin/leads", methods=["GET"])
 def get_all_leads():
-    db, u = g.db, require_admin(); leads = db.query(Lead).order_by(desc(Lead.created_at)).all()
-    return to_response([{"id": l.id, "first_name": l.first_name, "last_name": l.last_name, "email": l.email, "phone": l.phone, "source": l.source, "status": l.status, "notes": l.notes, "consultant_name": f"{c.first_name} {c.last_name}" if (c := db.query(User).get(l.consultant_id)) else "Unassigned", "created_at": l.created_at, "updated_at": l.updated_at} for l in leads])
+    db, u = g.db, require_admin()
+    return jsonify(cache_get_or_set("admin:leads", 30, lambda: serialize_model([{"id": l.id, "first_name": l.first_name, "last_name": l.last_name, "email": l.email, "phone": l.phone, "source": l.source, "status": l.status, "notes": l.notes, "consultant_name": f"{c.first_name} {c.last_name}" if (c := db.query(User).get(l.consultant_id)) else "Unassigned", "created_at": l.created_at, "updated_at": l.updated_at} for l in db.query(Lead).order_by(desc(Lead.created_at)).all()])))
 @app.route("/api/admin/leads/sources", methods=["GET"])
 def get_lead_sources_analytics():
-    require_admin(); raw = g.db.query(Lead.source, func.count(Lead.id)).group_by(Lead.source).all(); tot = sum((c for _, c in raw)) or 1
-    return to_response({"sources": [{"source": s or "Unknown", "count": c, "percentage": round(c / tot * 100, 1)} for s, c in raw], "total_leads": tot})
+    require_admin()
+    def _build():
+        raw = g.db.query(Lead.source, func.count(Lead.id)).group_by(Lead.source).all(); tot = sum((c for _, c in raw)) or 1
+        return {"sources": [{"source": s or "Unknown", "count": c, "percentage": round(c / tot * 100, 1)} for s, c in raw], "total_leads": tot}
+    return jsonify(cache_get_or_set("admin:lead_sources", 60, _build))
 @app.route("/api/admin/leads/analytics", methods=["GET"])
 def get_lead_analytics():
-    db, tot = g.db, require_admin() and g.db.query(Lead).count()
-    mleads = [{"month": (st := datetime.now().replace(day=1) - timedelta(days=30 * i)).strftime("%b"), "count": db.query(Lead).filter(Lead.created_at >= st, Lead.created_at < st + timedelta(days=30)).count()} for i in range(6)]
-    return to_response({"total_leads": tot, "active_leads": db.query(Lead).filter(Lead.status.in_(["new", "contacted", "qualified"])).count(), "converted_leads": db.query(Lead).filter(Lead.status == "closed_won").count(), "conversion_rate": round(db.query(Lead).filter(Lead.status == "closed_won").count() / tot * 100, 1) if tot else 0, "monthly_leads": list(reversed(mleads))})
+    db = g.db; require_admin()
+    def _build():
+        tot = db.query(Lead).count()
+        mleads = [{"month": (st := datetime.now().replace(day=1) - timedelta(days=30 * i)).strftime("%b"), "count": db.query(Lead).filter(Lead.created_at >= st, Lead.created_at < st + timedelta(days=30)).count()} for i in range(6)]
+        return {"total_leads": tot, "active_leads": db.query(Lead).filter(Lead.status.in_(["new", "contacted", "qualified"])).count(), "converted_leads": db.query(Lead).filter(Lead.status == "closed_won").count(), "conversion_rate": round(db.query(Lead).filter(Lead.status == "closed_won").count() / tot * 100, 1) if tot else 0, "monthly_leads": list(reversed(mleads))}
+    return jsonify(cache_get_or_set("admin:lead_analytics", 60, _build))
 
 @app.route("/api/market-trends", methods=["GET"], strict_slashes=False)
 def get_market_trends():

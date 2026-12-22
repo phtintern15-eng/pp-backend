@@ -4,6 +4,7 @@ MANDATORY — DB and environment configuration for cPanel/WSGI & Local Developme
 Conforms strictly to Project Structure — Generalized Standard (cPanel-Oriented).
 """
 import os
+import tempfile
 from datetime import timedelta
 from urllib.parse import quote_plus
 from dotenv import load_dotenv
@@ -42,10 +43,14 @@ CSS_DIR = os.path.join(FRONTEND_DIR, "css")
 JS_DIR = os.path.join(FRONTEND_DIR, "js")
 IMAGES_DIR = os.path.join(FRONTEND_DIR, "images")
 UPLOADS_DIR = os.path.join(FRONTEND_DIR, "uploads")
-SQLITE_PATH = os.path.join(BACKEND_DIR, "primeproperty.db")
+SQLITE_PATH = os.getenv("SQLITE_PATH") or os.path.join(
+    os.getenv("LOCALAPPDATA") or tempfile.gettempdir(),
+    "PrimeProperty",
+    "primeproperty.db",
+)
 
 # Ensure required directories exist (non-fatal on restricted cPanel paths)
-for _dir in (UPLOADS_DIR, CSS_DIR, JS_DIR, IMAGES_DIR):
+for _dir in (UPLOADS_DIR, CSS_DIR, JS_DIR, IMAGES_DIR, os.path.dirname(SQLITE_PATH)):
     try:
         os.makedirs(_dir, exist_ok=True)
     except OSError:

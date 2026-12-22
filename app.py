@@ -7,7 +7,7 @@ from flask import Flask, g, jsonify, make_response, request, send_from_directory
 from flask_cors import CORS
 from jose import JWTError, jwt
 from sqlalchemy import desc, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from werkzeug.exceptions import HTTPException as WerkzeugHTTPException
 for p in (os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.dirname(os.path.abspath(__file__)))): (sys.path.insert(0, p) if p not in sys.path else None)
 from config import config
@@ -91,6 +91,40 @@ def _parse_iso_dt(val: Any) -> Optional[datetime]:
     except ValueError:
         return None
 
+def _normalize_property_image_url(raw_url: Any) -> str:
+    if raw_url is None:
+        return ""
+    url = str(raw_url).strip().replace("\\", "/")
+    if not url:
+        return ""
+    if url.lower().startswith(("http://", "https://", "data:", "blob:", "//")):
+        return url
+    url = re.sub(r"^/?static/(images|uploads)/", r"/\1/", url, flags=re.IGNORECASE)
+    if re.match(r"^(images|uploads)/", url, flags=re.IGNORECASE):
+        url = "/" + url
+    if not url.startswith("/"):
+        if os.path.exists(os.path.join(UPLOADS_DIR, url)):
+            url = f"/uploads/{url}"
+        elif os.path.exists(os.path.join(IMAGES_DIR, url)):
+            url = f"/images/{url}"
+        else:
+            url = f"/uploads/{url}"
+    return url
+
+
+def _normalize_property_image_list(raw_urls: Any) -> List[str]:
+    if not raw_urls or not isinstance(raw_urls, (list, tuple)):
+        return []
+    seen = set()
+    cleaned: List[str] = []
+    for item in raw_urls:
+        norm = _normalize_property_image_url(item)
+        if norm and norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return cleaned
+
+
 def serialize_model(obj: Any) -> Any:
     if obj is None or isinstance(obj, (int, float, str, bool)): return obj
     if isinstance(obj, datetime): return obj.isoformat()
@@ -104,9 +138,21 @@ def serialize_model(obj: Any) -> Any:
             for col in obj.__table__.columns
             if col.name != "hashed_password"
         }
-        if isinstance(res.get("image_url"), str) and res["image_url"].startswith(("/static/images/", "/static/uploads/")):
-            res["image_url"] = res["image_url"][7:]
-        if hasattr(obj, "images"): res["images"] = [serialize_model(img) for img in getattr(obj, "images", [])]
+        if isinstance(res.get("image_url"), str):
+            res["image_url"] = _normalize_property_image_url(res["image_url"])
+        if hasattr(obj, "images"):
+            raw_imgs = [serialize_model(img) for img in getattr(obj, "images", [])]
+            raw_imgs.sort(key=lambda x: (not bool(x.get("is_primary")), x.get("id") or 0))
+            seen_urls = set()
+            clean_imgs = []
+            for img in raw_imgs:
+                norm_u = _normalize_property_image_url(img.get("image_url"))
+                if norm_u and norm_u not in seen_urls:
+                    seen_urls.add(norm_u)
+                    img["image_url"] = norm_u
+                    clean_imgs.append(img)
+            res["images"] = clean_imgs
+            res["image_urls"] = [img["image_url"] for img in clean_imgs]
         if hasattr(obj, "owner") and getattr(obj, "owner", None):
             ow = obj.owner; fn = f"{getattr(ow, 'first_name', '') or ''} {getattr(ow, 'last_name', '') or ''}".strip() or getattr(ow, "email", "Verified Owner")
             ow_phone = getattr(ow, "phone_number", None) or getattr(ow, "phone", None)
@@ -501,7 +547,18 @@ def owner_profile():
 @app.route("/api/owner/properties", methods=["GET"])
 def get_owner_properties():
     owner = check_role("owner")
-    return jsonify(cache_get_or_set(f"owner:{owner.id}:props", 120, lambda: serialize_model(g.db.query(Property).filter(Property.owner_id == owner.id).all())))
+    return jsonify(
+        cache_get_or_set(
+            f"owner:{owner.id}:props",
+            120,
+            lambda: serialize_model(
+                g.db.query(Property)
+                .options(selectinload(Property.images))
+                .filter(Property.owner_id == owner.id)
+                .all()
+            ),
+        )
+    )
 @app.route("/api/owner/stats", methods=["GET"])
 def get_owner_stats():
     u = check_role("owner")
@@ -522,7 +579,7 @@ def properties_root():
         u = get_current_user_from_request(db)
         body = request.get_json(silent=True) or {}
         raw_pd = PropertyCreate(**body).dict()
-        imgs = raw_pd.pop("image_urls", []) or []
+        imgs = _normalize_property_image_list(raw_pd.pop("image_urls", []) or [])
         req_owner = raw_pd.pop("owner_id", None)
         owner_id = u.id
         if req_owner not in (None, "") and is_admin_or_staff(u):
@@ -569,7 +626,8 @@ def properties_root():
             pd["listing_type"] = lt if lt in ("sale", "rent") else "sale"
 
         prop = Property(**pd, owner_id=owner_id); db.add(prop); db.commit(); db.refresh(prop)
-        for idx, iu in enumerate(imgs): (db.add(PropertyImage(property_id=prop.id, image_url=iu.strip(), is_primary=idx == 0)) if iu and str(iu).strip() else None)
+        for idx, iu in enumerate(imgs):
+            db.add(PropertyImage(property_id=prop.id, image_url=iu, is_primary=(idx == 0)))
         if imgs: db.commit(); db.refresh(prop)
         _invalidate_property_caches(prop.id, owner_id=owner_id)
         return to_response(prop), 201
@@ -577,7 +635,7 @@ def properties_root():
     cache_key = f"props:list:{q_key}"
     if (cached := cache_get_json(cache_key)) is not None:
         return jsonify(cached)
-    q = db.query(Property)
+    q = db.query(Property).options(selectinload(Property.images), selectinload(Property.owner))
     if (pt := request.args.get("property_type")):
         pt_up = pt.strip().upper()
         if pt_up in {"RESIDENTIAL", "COMMERCIAL", "OFFICE"}:
@@ -610,7 +668,13 @@ def property_detail(property_id):
         cache_key = f"props:item:{property_id}"
         if (cached := cache_get_json(cache_key)) is not None:
             return jsonify(cached)
-    db, prop = g.db, g.db.query(Property).get(property_id)
+    db = g.db
+    prop = (
+        db.query(Property)
+        .options(selectinload(Property.images), selectinload(Property.owner))
+        .filter(Property.id == property_id)
+        .first()
+    )
     if not prop: raise HTTPException(404, "Property not found")
     if request.method == "GET":
         payload = serialize_model(prop)
@@ -632,8 +696,10 @@ def property_detail(property_id):
         d["price"] = parse_property_price(d["price"])
     for k, v in d.items(): setattr(prop, k, v)
     if imgs is not None:
+        norm_imgs = _normalize_property_image_list(imgs)
         db.query(PropertyImage).filter(PropertyImage.property_id == prop.id).delete()
-        [db.add(PropertyImage(property_id=prop.id, image_url=iu.strip(), is_primary=idx == 0)) for idx, iu in enumerate(imgs) if iu and iu.strip()]
+        for idx, iu in enumerate(norm_imgs):
+            db.add(PropertyImage(property_id=prop.id, image_url=iu, is_primary=(idx == 0)))
     db.commit(); db.refresh(prop)
     _invalidate_property_caches(property_id, owner_id=prop_owner_id)
     return to_response(prop)
@@ -646,7 +712,10 @@ def upload_property_media():
     ext = os.path.splitext(f.filename)[1].lower()
     if ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm", ".mov", ".m4v"}: raise HTTPException(400, "Unsupported file format")
     os.makedirs(UPLOADS_DIR, exist_ok=True)
-    name = f"{int(time.time())}_{u.id}_{os.path.basename(f.filename).replace(' ', '_')}"
+    safe_base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(f.filename or "media")).strip("._") or "media"
+    if not safe_base.lower().endswith(ext):
+        safe_base = f"{safe_base}{ext}"
+    name = f"{int(time.time())}_{u.id}_{uuid.uuid4().hex[:8]}_{safe_base}"
     with open(os.path.join(UPLOADS_DIR, name), "wb") as dst: dst.write(f.read())
     return to_response({"url": f"/uploads/{name}", "filename": f.filename, "is_video": ext in {".mp4", ".webm", ".mov", ".m4v"}})
 @app.route("/api/consultations", methods=["GET", "POST"], strict_slashes=False)

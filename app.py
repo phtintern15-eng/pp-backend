@@ -1393,28 +1393,20 @@ def get_market_trends():
     cache_set_json(cache_key, payload, max(60, int((nxt - now).total_seconds())))
     return jsonify(payload)
 
-class ChatbotRequest(BaseModel): message: str = ""
+class ChatbotRequest(BaseModel):
+    message: str = ""
+    conversation_history: Optional[List[Dict[str, Any]]] = None
+
+
 @app.route("/api/ai-concierge-chat", methods=["POST"])
 def ai_concierge_chat():
     _enforce_rate_limit("chat", 30, 60)
     db: Session = g.db
-    msg = ((request.get_json(silent=True) or {}).get("message") or "").strip().lower()
-    def ans(txt, acts): return to_response({"status": "success", "reply": txt, "quick_actions": acts, "timestamp": datetime.utcnow().isoformat()})
-    city_map = {"bengaluru": "Bengaluru", "bangalore": "Bengaluru", "whitefield": "Whitefield", "indiranagar": "Indiranagar", "sadashivanagar": "Sadashivanagar", "mumbai": "Mumbai", "worli": "Worli", "bandra": "Bandra", "delhi": "Delhi", "goa": "Goa", "dubai": "Dubai", "london": "London", "beverly hills": "Beverly Hills", "miami": "Miami Beach", "paris": "Paris"}
-    for k, cname in city_map.items():
-        if k in msg:
-            props = db.query(Property).filter(or_(Property.city.ilike(f"%{cname}%"), Property.address.ilike(f"%{cname}%"))).limit(4).all()
-            txt = f"📍 **{cname} Portfolio Spotlight**:\n\n" + ("\n".join([f"• **{p.title}** - {p.price} | {p.bedrooms or 4} BHK | {p.city}" for p in props]) if props else f"No active public listings in {cname}. Contact advisory concierge for private pocket estates.")
-            return ans(txt, [{"label": f"🏰 View {cname} Estates", "action": "navigate", "url": f"/property?city={cname}"}, {"label": "💬 WhatsApp Broker", "action": "whatsapp", "text": f"Inquiring about {cname} estates"}])
-    rules = [
-        ((("maintenance", "service request", "repair", "plumb", "electric"), "🛠️ **Estate Maintenance & Client Services**\nSubmit work orders directly via our Client Services Portal.", [{"label": "🛠️ Submit Service Request", "action": "navigate", "url": "/service"}, {"label": "📋 Service Dashboard", "action": "navigate", "url": "/service-requests"}])), ((("viewing", "tour", "visit", "book appointment"), "📅 **Private Estate Viewings & Helipad Transfers**\nPrivate guided viewings arranged with senior curators.", [{"label": "📅 Book Private Tour", "action": "navigate", "url": "/service#private-viewing"}, {"label": "💬 WhatsApp Concierge", "action": "whatsapp", "text": "Book private viewing"}])),
-        ((("guidance value", "circle rate", "kaveri", "stamp duty"), "🏛️ **Karnataka Kaveri 2.0 Guidance Rate Tool**\nCalculate statutory stamp duty and registration cess across 31 Karnataka districts.", [{"label": "🏛️ Guidance Rate Calculator", "action": "navigate", "url": "/investment-dashboard#sr-valuation-tool"}, {"label": "📊 Market Dashboard", "action": "navigate", "url": "/investment-dashboard"}])), ((("pricing", "subscription", "plan", "cost", "fee"), "🏷️ **Advisory Membership & Portfolio Subscriptions**\n• **Sovereign Advisory**: ₹1,250/mo\n• **Presidential Portfolio**: ₹3,150/mo\n• **Royal Dynasty Trust**: Bespoke.", [{"label": "🏷️ Compare Plans", "action": "navigate", "url": "/pricing"}, {"label": "⚡ Instant Subscription", "action": "navigate", "url": "/pricing#payment-section"}])),
-        ((("foreign", "nri", "fema", "rbi", "repatriation"), "🌍 **Foreign Investor & NRI Advisory Desk**\n• FEMA Master Direction Compliance\n• NRE/NRO Capital Repatriation (Form 15CA/CB)\n• Remote Embassy POA Registration.", [{"label": "🌍 Foreign Buyer Guide", "action": "navigate", "url": "/foreign-investors"}, {"label": "📋 NRI Verification", "action": "navigate", "url": "/foreign-investors#fema-dossier"}])), ((("contact", "phone", "office", "email", "support", "headquarters"), "📞 **Global Headquarters & Concierge Desks**\n• **Bengaluru Flagship**: +91 (80) 4120-7799\n• **Dubai Desk**: +971 (4) 388-9900\n• **Email**: concierge@primeproperties.com", [{"label": "📞 Call Concierge", "action": "call", "phone": "+918041207799"}, {"label": "💬 WhatsApp Advisory", "action": "whatsapp", "text": "Prime Advisory assistance"}])),
-        ((("villa", "penthouse", "mansion", "waterfront", "estate", "property", "buy", "apartment"), "🏰 **Curated Ultra-Prime Inventory**\nBrowse our global collection of trophy penthouses, heritage bungalows, and beachfront estates.", [{"label": "🏰 Explore Properties", "action": "navigate", "url": "/property"}, {"label": "🔍 Search Filters", "action": "navigate", "url": "/properties"}])), ((("hello", "hi", "hey", "greetings", "namaste"), "✨ **Greetings and welcome to Prime Properties Concierge**.\nHow may I assist your portfolio today? Inquire about luxury estates, guidance values, NRI FEMA compliance, or advisory pricing.", [{"label": "🏰 Browse Estates", "action": "navigate", "url": "/property"}, {"label": "🏷️ Advisory Plans", "action": "navigate", "url": "/pricing"}]))
-    ]
-    for kw_tuple, rep, acts in rules:
-        if any(k in msg for k in kw_tuple): return ans(rep, acts)
-    return ans("Thank you for contacting Prime Properties Advisory Concierge.\nI can assist with properties, Kaveri 2.0 SR guidance rates, foreign/NRI compliance, pricing plans, and maintenance tickets.", [{"label": "🏰 Explore Properties", "action": "navigate", "url": "/property"}, {"label": "🏛️ SR Calculator", "action": "navigate", "url": "/investment-dashboard#sr-valuation-tool"}, {"label": "🏷️ Pricing Plans", "action": "navigate", "url": "/pricing"}, {"label": "💬 WhatsApp Desk", "action": "whatsapp", "text": f"Hello Prime Concierge: {msg}"}])
+    body = request.get_json(silent=True) or {}
+    msg = str(body.get("message") or "").strip()
+    history = body.get("conversation_history") if isinstance(body.get("conversation_history"), list) else []
+    from chatbot_engine import generate_chat_response
+    return to_response(generate_chat_response(db, msg, history))
 
 if __name__ == "__main__":
     from werkzeug.serving import run_simple
